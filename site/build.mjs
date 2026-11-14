@@ -224,7 +224,7 @@ garbage collector.</p>
 <ul class="cards">${cards}</ul>
 <h2>Source and downloads</h2>
 <p><a href="${REPO_URL}">Source code and issue tracker</a> ·
-<a href="${REPO_URL}/releases">Releases</a> (Windows and macOS)</p>
+<a href="${REPO_URL}/releases">Releases</a> (Windows and macOS) · <a href="https://stefan-zobel.github.io/privacy.html">Privacy Policy</a> · <img alt="Visits" src="https://hits.sh/stefan-zobel.github.io/Skarn.svg?label=visits" style="vertical-align: middle;"></p>
 </article>`,
   toc: "",
 });
