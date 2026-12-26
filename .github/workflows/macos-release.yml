@@ -1,0 +1,63 @@
+name: macOS release
+
+# Manual only: builds and tests skarnvm for Apple Silicon and offers it as a download on the run's
+# page. It publishes nothing; attaching the file to a GitHub release stays a manual step.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, e.g. 0.4.0 (empty = the branch selected above)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# Named explicitly, bash also fails a step when a command inside a pipe fails.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos:
+    name: macOS (arm64, Release)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      # Through the environment, never pasted into a script.
+      REF: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Configure
+        run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -- -j$(sysctl -n hw.logicalcpu)
+
+      # A red entry stops the run here, so a broken build is never offered.
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      # A tar keeps the executable bit, which a bare download would lose.
+      - name: Pack
+        run: |
+          file="Skarn-${REF//\//-}-macos-arm64.tar.gz"
+          tar czf "$file" -C build skarnvm
+          echo "FILE=$file" >> "$GITHUB_ENV"
+          echo "\`$(shasum -a 256 "$file")\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # `archive: false` uploads the file as it is instead of wrapping it in a zip.
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.FILE }}
+          archive: false
+          if-no-files-found: error
