@@ -392,6 +392,9 @@ private:
             case ItemKind::Stmt:
                 top_stmts_.push_back(static_cast<const StmtItem*>(it.get())->stmt.get());
                 break;
+            case ItemKind::Import:   // names are already resolved: nothing to declare
+            case ItemKind::Use:
+                break;
             }
         }
     }
