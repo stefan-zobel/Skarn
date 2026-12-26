@@ -49,6 +49,12 @@
     <ClInclude Include="Interpreter.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="Jit.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="X64Emitter.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="NumericOps.h">
       <Filter>Header Files</Filter>
     </ClInclude>

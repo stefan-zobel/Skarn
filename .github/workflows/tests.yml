@@ -67,6 +67,14 @@ jobs:
       - name: static_compiler_tests
         run: x64\Release\static_compiler_tests.exe
 
+      # The JIT exists on Windows x64 only: the same suite, once with it on and once with every
+      # function translated at its first call.
+      - name: static_compiler_tests (JIT)
+        run: x64\Release\static_compiler_tests.exe --jit
+
+      - name: static_compiler_tests (JIT, stress)
+        run: x64\Release\static_compiler_tests.exe --jit-stress
+
       - name: skarn_lsp selftest
         run: x64\Release\skarn_lsp.exe --selftest
 

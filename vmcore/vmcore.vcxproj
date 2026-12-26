@@ -100,6 +100,8 @@
     <ClInclude Include="Inline.h" />
     <ClInclude Include="Instruction.h" />
     <ClInclude Include="Interpreter.h" />
+    <ClInclude Include="Jit.h" />
+    <ClInclude Include="X64Emitter.h" />
     <ClInclude Include="NumericOps.h" />
     <ClInclude Include="Opcodes.h" />
     <ClInclude Include="Platform.h" />

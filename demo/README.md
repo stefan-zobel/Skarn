@@ -58,5 +58,9 @@ x64\Release\skarnvm.exe demo\json.skn
 ## Benchmark
 
 `bench/bench.skn` times three workloads (an integer loop, recursive Fibonacci, a lazy pipeline) and prints
-the cost per iteration, call or element. `bench/bench.py` runs the same workloads in CPython. The timings
+the cost per iteration, call or element. `bench/bench.py` runs the same workloads in CPython.
+`bench/codecbench.skn` times parsers and codecs written in Skarn: JSON, CRC-32, MurmurHash3, hex, binary
+integers, RESP and a regular expression.
+`bench/mapbench.skn` times programs that live on maps: counting, lookups, sets, deletion, growth, iteration
+and a breadth-first search. The timings
 depend on the machine; a run takes several seconds.

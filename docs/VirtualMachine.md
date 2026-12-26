@@ -286,8 +286,10 @@ the loops they replace ran one bytecode operation per byte, and they carry no na
 library functions over them are unchanged. The integer one answers through an option, so a malformed range
 is an ordinary absent value rather than an error channel; its magnitude is capped at the language's
 integer range in both signs. One consequence reaches every embedder: because ordinary string handling now
-calls a native, running a program built against the standard library WITHOUT a native table is no longer a
-valid configuration.
+calls a native, a program that REACHES one of them needs a native table. Tree-shaking decides the rest, so a
+program that calls no native still runs without one. A call that finds no table, an id outside the table, or
+an entry left empty is a located fault naming the native rather than a jump through nothing — so a host may
+also hand over a table with entries deliberately left out.
 
 **Adding a native:**
 
@@ -691,7 +693,8 @@ line would cost a program printing a million lines four to eleven times its run 
 
 `run_switch_loop` in `Interpreter.h` is a single `while (true) { switch (opcode) }` loop. The instruction
 pointer, register window, return-stack cursors and current frame size live in local variables, which the
-compiler keeps in machine registers.
+compiler keeps in machine registers. On Windows the loop is placed at the start of the code section
+(`.text$a`), because its speed depends on its alignment and the compiler guarantees only 16 bytes.
 
 **Safepoints.** The collector reads roots through `Context`, but the live cursors are locals. So the loop
 writes them back (`SYNC_TO_CTX`) immediately before every opcode that can allocate. Between allocations the

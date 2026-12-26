@@ -1,0 +1,65 @@
+// jitbench.skn -- three Int kernels made only of the operations the experimental baseline
+// translator supports, so interpreted and translated runs can be compared.
+//
+//   skarnvm demo/bench/jitbench.skn
+//   skarnvm --jit --jit-report demo/bench/jitbench.skn
+//
+// Each line reports the kernel, its checksum and its wall time. The checksums must not depend on
+// the options. An optional argument scales the work (default 1).
+use std::env::*
+
+
+fn sumTo(n: Int) -> Int {
+    let mut s = 0
+    let mut i = 0
+    while i < n {
+        s = s + i
+        i = i + 1
+    }
+    s
+}
+
+fn fib(k: Int) -> Int {
+    if k < 2 { k } else { fib(k - 1) + fib(k - 2) }
+}
+
+fn isPrime(n: Int) -> Bool {
+    let mut d = 2
+    while d * d <= n {
+        if n % d == 0 {
+            return false
+        }
+        d = d + 1
+    }
+    true
+}
+
+fn countPrimes(n: Int) -> Int {
+    let mut count = 0
+    let mut i = 2
+    while i < n {
+        if isPrime(i) {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+let argv = args()
+let scale = if len(argv) > 0 { unwrapOr(parseInt(argv[0]), 1) } else { 1 }
+
+let t0 = nanoTime()
+let a = sumTo(60000000 * scale)
+let t1 = nanoTime()
+let mut b = 0
+for _ in range(0, scale) {
+    b = fib(32)
+}
+let t2 = nanoTime()
+let c = countPrimes(300000 * scale)
+let t3 = nanoTime()
+
+println("loop    checksum=" + a + " wall_ns=" + (t1 - t0))
+println("fib     checksum=" + b + " wall_ns=" + (t2 - t1))
+println("primes  checksum=" + c + " wall_ns=" + (t3 - t2))

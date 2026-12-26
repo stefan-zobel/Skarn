@@ -253,7 +253,12 @@ void print_usage() {
                  "  --sroa       dissolve a non-escaping struct binding into one register per\n"
                  "               FIELD, so the object is never built. Codegen-only (same values),\n"
                  "               OFF by default, and dependent on inlining. --sroa-max-fields N\n"
-                 "               caps the field count it will dissolve; 0 dissolves nothing\n";
+                 "               caps the field count it will dissolve; 0 dissolves nothing\n"
+                 "  --jit        EXPERIMENTAL, Windows x64 only: translate the program's arithmetic,\n"
+                 "               field accesses, calls and small allocations to machine code. Also\n"
+                 "               valid with --run-bytecode. --jit-stress translates every supported\n"
+                 "               instruction on its own (slow, for testing), --jit-report prints a\n"
+                 "               tally to standard error\n";
 }
 
 // Print the offending source line and a caret under the fault column. Only renders when
@@ -375,6 +380,7 @@ int main(int argc, char** argv) {
     bool sroa_report = false;                // --sroa-report: dissolution tally to stderr
     int  sroa_max_fields = svc::sroa_max_fields();   // --sroa-max-fields N (0 = the null control)
     bool sroa_given  = false;   // for the --run-bytecode check
+    bool jit_report  = false;   // --jit-report: translation tally to stderr after the run
     std::vector<std::string> script_args;   // positional args AFTER the script path -> args()
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -442,6 +448,14 @@ int main(int argc, char** argv) {
             sroa_on = true;  sroa_given = true;
         } else if (arg == "--no-sroa") {
             sroa_on = false; sroa_given = true;
+        } else if (arg == "--jit" || arg == "--jit-stress") {
+            if (!SKARN_HAS_JIT) {
+                std::cerr << "error: " << arg << " is available on Windows x64 only\n";
+                return 2;
+            }
+            set_jit_mode(arg == "--jit" ? JitMode::On : JitMode::Stress);
+        } else if (arg == "--jit-report") {
+            jit_report = true;
         } else if (arg == "--sroa-report") {
             sroa_report = true; sroa_given = true;
         } else if (arg == "--sroa-max-fields") {
@@ -471,6 +485,28 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // Printed on every way out of main once a program has run, a fault and exit(code) included.
+    struct JitReport {
+        const bool& wanted;
+        ~JitReport() {
+            if (!wanted) return;
+            JitStats s = jit_stats();
+            std::cerr << "[jit] programs=" << s.programs << " translated=" << s.translated << "/"
+                      << s.instructions << " entry_points=" << s.entry_points << " code_bytes="
+                      << s.code_bytes << " translate_us=" << s.translate_ns / 1000
+                      << " entries=" << s.entries << "\n";
+            for (int shown = 0; shown < 8; ++shown) {       // the opcodes that cost most crossings
+                const OpEntry* top = nullptr;
+                for (const OpEntry& e : OpList)
+                    if (s.exits[static_cast<uint8_t>(e.id)]
+                        && (!top || s.exits[static_cast<uint8_t>(e.id)] > s.exits[static_cast<uint8_t>(top->id)])) top = &e;
+                if (!top) break;
+                std::cerr << "[jit]   exits at " << top->name << ": " << s.exits[static_cast<uint8_t>(top->id)] << "\n";
+                s.exits[static_cast<uint8_t>(top->id)] = 0;
+            }
+        }
+    } jit_reporter{ jit_report };
+
     // ---- --dump-names: a listing of the embedded std, not of a program ----------
     // Alone or not at all: any other option or a script path would be silently ignored.
     if (dump_names) {

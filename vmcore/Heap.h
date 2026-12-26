@@ -233,6 +233,21 @@ public:
     [[nodiscard]] const GcStats& stats() const noexcept { return stats_; }
     void reset_stats() noexcept { stats_ = GcStats{}; }
 
+    // -------------------------------------------------------------------
+    // For the baseline translator (Jit.h), whose code performs alloc_slots() itself when the
+    // object fits. The addresses are stable for the Heap's lifetime; the limit moves only in
+    // collect() and in a growth, neither of which generated code can reach.
+    // -------------------------------------------------------------------
+    struct BumpAccess {
+        std::byte** cursor;           // where the next object goes
+        uint64_t*   objects_alloced;  // GcStats, kept by every allocation
+        uint64_t*   bytes_alloced;
+    };
+    [[nodiscard]] BumpAccess bump_access() noexcept {
+        return { &bump_, &stats_.objects_alloced, &stats_.bytes_alloced };
+    }
+    [[nodiscard]] const std::byte* bump_limit() const noexcept { return space_[active_] + semi_capacity_; }
+
     explicit Heap(size_t initial_semi = INITIAL_SEMI)
         : semi_capacity_(0)
         , active_(0)

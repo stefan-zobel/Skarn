@@ -69,6 +69,10 @@
 #include "Execute.h"
 #include "NativeRegistry.h" // NativeId ids for build_native_table()
 #include "Natives.h"        // build_native_table() declaration
+
+// Defined with the other std::math natives; execute() tells the translator about these two.
+static Value native_sqrt(Value* a, uint8_t, Context*);
+static Value native_fabs(Value* a, uint8_t, Context*);
 #include "Interpreter.h"   // run_switch: the register-resident while{switch} dispatcher
 #include "ValueCodec.h"    // vcodec::deep_eq is defined here, over Interpreter.h's worker
 
@@ -1285,11 +1289,36 @@ VM_Resources execute(const std::vector<uint32_t>& bytecode,
         vm.const_array_pool_size = carr_pool.slots.size();
     }
 
+    // Translate the program if asked to. Only a root runs generated code, and only a program
+    // that states its functions' frame sizes can be translated. Patches entry points into `padded`.
+    std::unique_ptr<vm_jit::JitCode> jit;
+    const JitMode jit_mode = static_cast<JitMode>(vm_jit::g_mode.load(std::memory_order_relaxed));
+    if (jit_mode != JitMode::Off && !task && fn_table)
+        jit = vm_jit::JitCode::build(padded, bytecode.size(), top_frame_size, vm, res, jit_mode,
+                                     { native_sqrt, native_fabs });
+    vm.jit = jit.get();
+
     run_switch(&ctx);
 #ifdef VM_COUNT_OPS
     vm_prof::dump_op_counts();   // profiling build only; writes to stderr (see Interpreter.h)
 #endif
     return res;
+}
+
+void set_jit_mode(JitMode mode) {
+    vm_jit::g_mode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
+}
+JitStats jit_stats() {
+    JitStats s;
+    s.programs     = vm_jit::g_programs;
+    s.instructions = vm_jit::g_instructions;
+    s.translated   = vm_jit::g_translated;
+    s.entry_points = vm_jit::g_entry_points;
+    s.code_bytes   = vm_jit::g_code_bytes;
+    s.translate_ns = vm_jit::g_translate_ns;
+    s.entries      = vm_jit::g_entries;
+    for (size_t o = 0; o < 256; ++o) s.exits[o] = vm_jit::g_exits[o];
+    return s;
 }
 
 // The structural-equality seam for ValueCodec.h. value_deep_eq is TU-local to this file

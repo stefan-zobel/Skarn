@@ -298,11 +298,16 @@ union Value {
         return Value{ TAG_SPECIAL | static_cast<uint64_t>(SpecialType::Func) | (static_cast<uint64_t>(fnId) << 8) };
     }
 
+    // The multipliers of hash() (splitmix64's). Named because the translator (Jit.h) emits the
+    // same function.
+    static constexpr uint64_t HASH_MUL_1 = 0xbf58476d1ce4e5b9ULL;
+    static constexpr uint64_t HASH_MUL_2 = 0x94d049bb133111ebULL;
+
     [[nodiscard]] SKARN_FORCEINLINE
     constexpr uint32_t hash() const noexcept {
         uint64_t x = bits;
-        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        x = (x ^ (x >> 30)) * HASH_MUL_1;
+        x = (x ^ (x >> 27)) * HASH_MUL_2;
         x = x ^ (x >> 31);
         return static_cast<uint32_t>(x);
     }
