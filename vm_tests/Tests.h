@@ -32,7 +32,8 @@
 #include "Natives.h"        // build_native_table() -- the real native registry
 #include "ThreadSlotTable.h"// the per-thread fault rendezvous -> test_thread_slot_table
 #include "ValueCodec.h"     // value graph <-> byte buffer -> test_value_codec_*
-#include "X64Emitter.h"     // the translator's encoder -> test_jit_emitter
+#include "X64Emitter.h"     // the translator's two encoders -> test_jit_emitter*
+#include "A64Emitter.h"
 
 // =============================================================================
 // Minimal test harness -- lets the suite FAIL THE BUILD (non-zero exit code).
@@ -10910,10 +10911,12 @@ inline bool jit_same(Assembler& as, uint8_t top, JitRun* out = nullptr) {
 inline void test_jit_emitter() {
     std::cout << "=== jit_emitter ===\n";
     using namespace vm_jit;
+    using Reg = X64Emitter::Reg;
+    using Fp  = X64Emitter::Fp;
     auto is = [](auto emit, std::vector<uint8_t> want) {
         X64Emitter e;
         emit(e);
-        return e.finish() == want;
+        return e.resolve() && e.code() == want;
     };
     check(is([](X64Emitter& e) { e.mov(Reg::rax, Reg::rdx); },               { 0x48, 0x89, 0xD0 }));
     check(is([](X64Emitter& e) { e.mov(Reg::r11, Reg::rdx); },               { 0x49, 0x89, 0xD3 }));
@@ -10930,16 +10933,16 @@ inline void test_jit_emitter() {
     check(is([](X64Emitter& e) { e.alu_mem(Alu::Cmp, Reg::r10, Reg::rcx, 24); }, { 0x4C, 0x3B, 0x51, 0x18 }));
     check(is([](X64Emitter& e) { e.alu_imm(Alu::Sub, Reg::r8, 16); },        { 0x49, 0x83, 0xE8, 0x10 }));
     check(is([](X64Emitter& e) { e.alu_imm(Alu::Or, Reg::rax, 0xFFFF); },    { 0x48, 0x81, 0xC8, 0xFF, 0xFF, 0x00, 0x00 }));
-    check(is([](X64Emitter& e) { e.imul_mem(Reg::rax, Reg::rdx, 8); },       { 0x48, 0x0F, 0xAF, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.mul_mem(Reg::rax, Reg::rdx, 8); },       { 0x48, 0x0F, 0xAF, 0x42, 0x08 }));
     check(is([](X64Emitter& e) { e.shift(Shift::Shl, Reg::rax, 16); },       { 0x48, 0xC1, 0xE0, 0x10 }));
     check(is([](X64Emitter& e) { e.shift(Shift::Sar, Reg::r10, 16); },       { 0x49, 0xC1, 0xFA, 0x10 }));
     check(is([](X64Emitter& e) { e.cqo(); e.idiv(Reg::r10); },               { 0x48, 0x99, 0x49, 0xF7, 0xFA }));
-    check(is([](X64Emitter& e) { e.setcc_eax(Cond::L); },                    { 0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC0 }));
+    check(is([](X64Emitter& e) { e.setcc_a(Cond::L); },                    { 0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC0 }));
     check(is([](X64Emitter& e) { e.test_byte_mem(Reg::rdx, 8, 1); },         { 0xF6, 0x42, 0x08, 0x01 }));
     check(is([](X64Emitter& e) { e.store_byte_index(Reg::rax, Reg::r9, 3); }, { 0x42, 0xC6, 0x04, 0x08, 0x03 }));
     check(is([](X64Emitter& e) { e.load_index8(Reg::rax, Reg::r10, Reg::r9); },  { 0x4B, 0x8B, 0x04, 0xCA }));
     check(is([](X64Emitter& e) { e.store_index8(Reg::r10, Reg::r9, Reg::rax); }, { 0x4B, 0x89, 0x04, 0xCA }));
-    check(is([](X64Emitter& e) { e.jmp_index2(Reg::r10, Reg::rax); },        { 0x41, 0xFF, 0x24, 0x42 }));
+    check(is([](X64Emitter& e) { e.jmp_table(Reg::r10, Reg::rax); },        { 0x41, 0xFF, 0x24, 0x42 }));
     check(is([](X64Emitter& e) { e.load16(Reg::r10, Reg::rax, -2); },        { 0x4C, 0x0F, 0xB7, 0x50, 0xFE }));
     check(is([](X64Emitter& e) { e.load32(Reg::r11, Reg::rax, -8); },        { 0x44, 0x8B, 0x58, 0xF8 }));
     check(is([](X64Emitter& e) { e.load32(Reg::rax, Reg::rax, -8); },        { 0x8B, 0x40, 0xF8 }));
@@ -10957,24 +10960,24 @@ inline void test_jit_emitter() {
     check(is([](X64Emitter& e) { e.neg(Reg::rax); },                         { 0x48, 0xF7, 0xD8 }));
     check(is([](X64Emitter& e) { e.add_mem(Reg::r11, 0, Reg::r10); },        { 0x4D, 0x01, 0x13 }));
     check(is([](X64Emitter& e) { e.add_mem_imm(Reg::r10, 0, 1); },           { 0x49, 0x81, 0x02, 0x01, 0x00, 0x00, 0x00 }));
-    check(is([](X64Emitter& e) { e.movsd_load(Xmm::x0, Reg::rdx, 8); },      { 0xF2, 0x0F, 0x10, 0x42, 0x08 }));
-    check(is([](X64Emitter& e) { e.movsd_store(Reg::rdx, 0, Xmm::x4); },     { 0xF2, 0x0F, 0x11, 0x22 }));
-    check(is([](X64Emitter& e) { e.sse(Sse::Add, Xmm::x0, Xmm::x5); },       { 0xF2, 0x0F, 0x58, 0xC5 }));
-    check(is([](X64Emitter& e) { e.sse_mem(Sse::Mul, Xmm::x0, Reg::rdx, 8); }, { 0xF2, 0x0F, 0x59, 0x42, 0x08 }));
-    check(is([](X64Emitter& e) { e.sse_mem(Sse::Sqrt, Xmm::x0, Reg::rdx, 0); }, { 0xF2, 0x0F, 0x51, 0x02 }));
-    check(is([](X64Emitter& e) { e.ucomisd(Xmm::x0, Xmm::x0); },             { 0x66, 0x0F, 0x2E, 0xC0 }));
-    check(is([](X64Emitter& e) { e.ucomisd_mem(Xmm::x0, Reg::rdx, 8); },     { 0x66, 0x0F, 0x2E, 0x42, 0x08 }));
-    check(is([](X64Emitter& e) { e.xor_xmm(Xmm::x0); },                      { 0x0F, 0x57, 0xC0 }));
-    check(is([](X64Emitter& e) { e.cvtsi2sd(Xmm::x0, Reg::rax); },           { 0xF2, 0x48, 0x0F, 0x2A, 0xC0 }));
-    check(is([](X64Emitter& e) { e.cvttsd2si(Reg::rax, Xmm::x0); },          { 0xF2, 0x48, 0x0F, 0x2C, 0xC0 }));
-    check(is([](X64Emitter& e) { e.movq(Xmm::x4, Reg::r11); },               { 0x66, 0x49, 0x0F, 0x6E, 0xE3 }));
-    check(is([](X64Emitter& e) { e.dup_low(Xmm::x4); },                      { 0x66, 0x0F, 0x6C, 0xE4 }));
-    check(is([](X64Emitter& e) { e.movups_store(Reg::rdx, 16, Xmm::x4); },   { 0x0F, 0x11, 0x62, 0x10 }));
+    check(is([](X64Emitter& e) { e.load_fp(Fp::F0, Reg::rdx, 8); },      { 0xF2, 0x0F, 0x10, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.store_fp(Reg::rdx, 0, Fp::Undef); },     { 0xF2, 0x0F, 0x11, 0x22 }));
+    check(is([](X64Emitter& e) { e.fp(FpOp::Add, Fp::F0, Fp::Zero); },       { 0xF2, 0x0F, 0x58, 0xC5 }));
+    check(is([](X64Emitter& e) { e.fp_mem(FpOp::Mul, Fp::F0, Reg::rdx, 8); }, { 0xF2, 0x0F, 0x59, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.fp_mem(FpOp::Sqrt, Fp::F0, Reg::rdx, 0); }, { 0xF2, 0x0F, 0x51, 0x02 }));
+    check(is([](X64Emitter& e) { e.fcmp(Fp::F0, Fp::F0); },             { 0x66, 0x0F, 0x2E, 0xC0 }));
+    check(is([](X64Emitter& e) { e.fcmp_mem(Fp::F0, Reg::rdx, 8); },     { 0x66, 0x0F, 0x2E, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.fp_zero(Fp::F0); },                      { 0x0F, 0x57, 0xC0 }));
+    check(is([](X64Emitter& e) { e.int_to_fp(Fp::F0, Reg::rax); },           { 0xF2, 0x48, 0x0F, 0x2A, 0xC0 }));
+    check(is([](X64Emitter& e) { e.fp_to_int(Reg::rax, Fp::F0, 0); },          { 0xF2, 0x48, 0x0F, 0x2C, 0xC0 }));
+    check(is([](X64Emitter& e) { e.move_bits(Fp::Undef, Reg::r11); },               { 0x66, 0x49, 0x0F, 0x6E, 0xE3 }));
+    check(is([](X64Emitter& e) { e.dup_low(Fp::Undef); },                      { 0x66, 0x0F, 0x6C, 0xE4 }));
+    check(is([](X64Emitter& e) { e.store_fp2(Reg::rdx, 16, Fp::Undef); },   { 0x0F, 0x11, 0x62, 0x10 }));
     check(is([](X64Emitter& e) { e.load_index1(Reg::rax, Reg::r8, Reg::r10); }, { 0x4B, 0x8B, 0x04, 0x10 }));
-    check(is([](X64Emitter& e) { e.imul(Reg::r10, Reg::rax); }, { 0x4C, 0x0F, 0xAF, 0xD0 }));
-    check(is([](X64Emitter& e) { e.movq(Xmm::x1, Reg::r9); }, { 0x66, 0x49, 0x0F, 0x6E, 0xC9 }));
-    check(is([](X64Emitter& e) { e.movq(Reg::r9, Xmm::x1); }, { 0x66, 0x49, 0x0F, 0x7E, 0xC9 }));
-    check(is([](X64Emitter& e) { e.movq(Reg::rax, Xmm::x0); }, { 0x66, 0x48, 0x0F, 0x7E, 0xC0 }));
+    check(is([](X64Emitter& e) { e.mul(Reg::r10, Reg::rax); }, { 0x4C, 0x0F, 0xAF, 0xD0 }));
+    check(is([](X64Emitter& e) { e.move_bits(Fp::F1, Reg::r9); }, { 0x66, 0x49, 0x0F, 0x6E, 0xC9 }));
+    check(is([](X64Emitter& e) { e.move_bits(Reg::r9, Fp::F1); }, { 0x66, 0x49, 0x0F, 0x7E, 0xC9 }));
+    check(is([](X64Emitter& e) { e.move_bits(Reg::rax, Fp::F0); }, { 0x66, 0x48, 0x0F, 0x7E, 0xC0 }));
     check(is([](X64Emitter& e) { e.call_reg(Reg::rax); }, { 0xFF, 0xD0 }));
     check(is([](X64Emitter& e) { e.call_reg(Reg::r11); }, { 0x41, 0xFF, 0xD3 }));
     check(is([](X64Emitter& e) { auto l = e.new_label(); e.bind(l); e.call(l); }, { 0xE8, 0xFB, 0xFF, 0xFF, 0xFF }));
@@ -10989,6 +10992,157 @@ inline void test_jit_emitter() {
     check(is([](X64Emitter& e) { auto l = e.new_label(); e.bind(l); e.jmp(l); }, { 0xE9, 0xFB, 0xFF, 0xFF, 0xFF }));
     check(is([](X64Emitter& e) { auto l = e.new_label(); e.jcc(Cond::GE, l); e.ret(); e.bind(l); },
              { 0x0F, 0x8D, 0x01, 0x00, 0x00, 0x00, 0xC3 }));
+}
+
+// The arm64 encoder produces bytes in a host buffer, so its encodings are checked on every platform.
+inline void test_jit_emitter_a64() {
+    std::cout << "=== jit_emitter_a64 ===\n";
+    using namespace vm_jit;
+    using Reg = A64Emitter::Reg;
+    using Fp  = A64Emitter::Fp;
+    auto is = [](auto emit, std::vector<uint32_t> want) {
+        A64Emitter e;
+        emit(e);
+        return e.resolve() && e.size() == 4 * want.size()
+            && std::memcmp(e.code().data(), want.data(), e.size()) == 0;
+    };
+    // mov x8, x9
+    check(is([](A64Emitter& e) { e.mov(Reg::A, Reg::B); }, { 0xAA0903E8 }));
+    // ldr x8, [x12, #8]
+    check(is([](A64Emitter& e) { e.load(Reg::A, Reg::Window, 8); }, { 0xF9400588 }));
+    // ldur x10, [x8, #-8]
+    check(is([](A64Emitter& e) { e.load(Reg::Tag, Reg::A, -8); }, { 0xF85F810A }));
+    // mov x17, #40000; add x17, x12, x17; ldr x8, [x17]
+    check(is([](A64Emitter& e) { e.load(Reg::A, Reg::Window, 40000); }, { 0xD2938811, 0x8B110191, 0xF9400228 }));
+    // str x12, [x13, #8]
+    check(is([](A64Emitter& e) { e.store(Reg::Frames, 8, Reg::Window); }, { 0xF90005AC }));
+    // ldur w10, [x8, #-8]
+    check(is([](A64Emitter& e) { e.load32(Reg::Tag, Reg::A, -8); }, { 0xB85F810A }));
+    // ldurh w9, [x8, #-2]
+    check(is([](A64Emitter& e) { e.load16(Reg::B, Reg::A, -2); }, { 0x785FE109 }));
+    // ldurb w8, [x10, #-1]
+    check(is([](A64Emitter& e) { e.load8(Reg::A, Reg::Tag, -1); }, { 0x385FF148 }));
+    // strb w10, [x8]
+    check(is([](A64Emitter& e) { e.store8(Reg::A, 0, Reg::Tag); }, { 0x3900010A }));
+    // add x9, x12, #2040
+    check(is([](A64Emitter& e) { e.lea(Reg::B, Reg::Window, 2040); }, { 0x911FE189 }));
+    // movz x10, #0xFFF9, lsl #48
+    check(is([](A64Emitter& e) { e.mov_imm64(Reg::Tag, 0xFFF9000000000000ull); }, { 0xD2FFFF2A }));
+    // movn x8, #0xEDCB
+    check(is([](A64Emitter& e) { e.mov_imm64(Reg::A, 0xFFFFFFFFFFFF1234ull); }, { 0x929DB968 }));
+    // movz x8, #0x5678; movk x8, #0x1234, lsl #32
+    check(is([](A64Emitter& e) { e.mov_imm64(Reg::A, 0x0000123400005678ull); }, { 0xD28ACF08, 0xF2C24688 }));
+    // movz x8, #0
+    check(is([](A64Emitter& e) { e.mov_a_imm32(0); }, { 0xD2800008 }));
+    // ldr x8, [x9, x14, lsl #3]
+    check(is([](A64Emitter& e) { e.load_index8(Reg::A, Reg::B, Reg::Depth); }, { 0xF86E7928 }));
+    // str x8, [x9, x14, lsl #3]
+    check(is([](A64Emitter& e) { e.store_index8(Reg::B, Reg::Depth, Reg::A); }, { 0xF82E7928 }));
+    // ldr x8, [x13, x9]
+    check(is([](A64Emitter& e) { e.load_index1(Reg::A, Reg::Frames, Reg::B); }, { 0xF86969A8 }));
+    // ldrh w8, [x8, x9, lsl #1]
+    check(is([](A64Emitter& e) { e.load16_index2(Reg::A, Reg::A, Reg::B); }, { 0x78697908 }));
+    // mov x16, #3; strb w16, [x8, x14]
+    check(is([](A64Emitter& e) { e.store_byte_index(Reg::A, Reg::Depth, 3); }, { 0xD2800070, 0x382E6910 }));
+    // ubfx x8, x8, #0, #48
+    check(is([](A64Emitter& e) { e.low48(Reg::A); }, { 0xD340BD08 }));
+    // sbfx x9, x9, #0, #48
+    check(is([](A64Emitter& e) { e.sign48(Reg::B); }, { 0x9340BD29 }));
+    // orr x8, x8, x10
+    check(is([](A64Emitter& e) { e.alu(Alu::Or, Reg::A, Reg::Tag); }, { 0xAA0A0108 }));
+    // cmp x8, x9
+    check(is([](A64Emitter& e) { e.alu(Alu::Cmp, Reg::A, Reg::B); }, { 0xEB09011F }));
+    // ldr x16, [x12, #8]; sub x8, x8, x16
+    check(is([](A64Emitter& e) { e.alu_mem(Alu::Sub, Reg::A, Reg::Window, 8); }, { 0xF9400590, 0xCB100108 }));
+    // sub x13, x13, #16
+    check(is([](A64Emitter& e) { e.alu_imm(Alu::Sub, Reg::Frames, 16); }, { 0xD10041AD }));
+    // cmp x8, #5
+    check(is([](A64Emitter& e) { e.alu_imm(Alu::Cmp, Reg::A, 5); }, { 0xF100151F }));
+    // mov x16, #1; eor x8, x8, x16
+    check(is([](A64Emitter& e) { e.alu_imm(Alu::Xor, Reg::A, 1); }, { 0xD2800030, 0xCA100108 }));
+    // mul x9, x9, x8
+    check(is([](A64Emitter& e) { e.mul(Reg::B, Reg::A); }, { 0x9B087D29 }));
+    // lsl x8, x8, #16
+    check(is([](A64Emitter& e) { e.shift(Shift::Shl, Reg::A, 16); }, { 0xD370BD08 }));
+    // lsr x9, x9, #48
+    check(is([](A64Emitter& e) { e.shift(Shift::Shr, Reg::B, 48); }, { 0xD370FD29 }));
+    // asr x8, x8, #16
+    check(is([](A64Emitter& e) { e.shift(Shift::Sar, Reg::A, 16); }, { 0x9350FD08 }));
+    // ror x8, x8, #8
+    check(is([](A64Emitter& e) { e.shift(Shift::Ror, Reg::A, 8); }, { 0x93C82108 }));
+    // asr x8, x8, x9
+    check(is([](A64Emitter& e) { e.shift_by(Shift::Sar, Reg::A, Reg::A, Reg::B); }, { 0x9AC92908 }));
+    // neg x8, x8
+    check(is([](A64Emitter& e) { e.neg(Reg::A); }, { 0xCB0803E8 }));
+    // ldr x16, [x8, #8]; sub x16, x16, #1; str x16, [x8, #8]
+    check(is([](A64Emitter& e) { e.add_mem_imm(Reg::A, 8, -1); }, { 0xF9400510, 0xD1000610, 0xF9000510 }));
+    // sdiv x16, x8, x9; msub x8, x16, x9, x8
+    check(is([](A64Emitter& e) { e.divide(true); }, { 0x9AC90D10, 0x9B09A208 }));
+    // cset w8, lt
+    check(is([](A64Emitter& e) { e.setcc_a(Cond::L); }, { 0x1A9FA7E8 }));
+    // ldrb w16, [x12, #8]; tst w16, #1
+    check(is([](A64Emitter& e) { e.test_byte_mem(Reg::Window, 8, 1); }, { 0x39402190, 0x7200021F }));
+    // ldurb w16, [x8, #-3]; cmp w16, #2
+    check(is([](A64Emitter& e) { e.cmp_byte_mem(Reg::A, -3, 2); }, { 0x385FD110, 0x71000A1F }));
+    // ldur w16, [x10, #-8]; cmp w9, w16
+    check(is([](A64Emitter& e) { e.cmp32_mem(Reg::B, Reg::Tag, -8); }, { 0xB85F8150, 0x6B10013F }));
+    // ldr d0, [x12, #8]
+    check(is([](A64Emitter& e) { e.load_fp(Fp::F0, Reg::Window, 8); }, { 0xFD400580 }));
+    // stur q4, [x12, #8]
+    check(is([](A64Emitter& e) { e.store_fp2(Reg::Window, 8, Fp::Undef); }, { 0x3C808184 }));
+    // add x17, x12, #2040; str q4, [x17]
+    check(is([](A64Emitter& e) { e.store_fp2(Reg::Window, 2040, Fp::Undef); }, { 0x911FE191, 0x3D800224 }));
+    // ldr d16, [x12, #8]; fsub d0, d0, d16
+    check(is([](A64Emitter& e) { e.fp_mem(FpOp::Sub, Fp::F0, Reg::Window, 8); }, { 0xFD400590, 0x1E703800 }));
+    // fsqrt d0, d1
+    check(is([](A64Emitter& e) { e.fp(FpOp::Sqrt, Fp::F0, Fp::F1); }, { 0x1E61C020 }));
+    // fcmp d0, d0
+    check(is([](A64Emitter& e) { e.fcmp(Fp::F0, Fp::F0); }, { 0x1E602000 }));
+    // fmov d5, xzr
+    check(is([](A64Emitter& e) { e.fp_zero(Fp::Zero); }, { 0x9E6703E5 }));
+    // dup v4.2d, v4.d[0]
+    check(is([](A64Emitter& e) { e.dup_low(Fp::Undef); }, { 0x4E080484 }));
+    // scvtf d0, x8
+    check(is([](A64Emitter& e) { e.int_to_fp(Fp::F0, Reg::A); }, { 0x9E620100 }));
+    // fmov d1, x14
+    check(is([](A64Emitter& e) { e.move_bits(Fp::F1, Reg::Depth); }, { 0x9E6701C1 }));
+    // fmov x14, d1
+    check(is([](A64Emitter& e) { e.move_bits(Reg::Depth, Fp::F1); }, { 0x9E66002E }));
+    // fcmp d0, d0; b.vs .+8; fcvtzs x8, d0
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.fp_to_int(Reg::A, Fp::F0, l); e.bind(l); }, { 0x1E602000, 0x54000046, 0x9E780008 }));
+    // br x8
+    check(is([](A64Emitter& e) { e.jmp_reg(Reg::A); }, { 0xD61F0100 }));
+    // add x17, x9, x8, lsl #1; ldr x16, [x17]; br x16
+    check(is([](A64Emitter& e) { e.jmp_table(Reg::B, Reg::A); }, { 0x8B080531, 0xF9400230, 0xD61F0200 }));
+    // b .
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.bind(l); e.jmp(l); }, { 0x14000000 }));
+    // bl .
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.bind(l); e.call(l); }, { 0x94000000 }));
+    // b.lo .+4
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.jcc(Cond::B, l); e.bind(l); }, { 0x54000023 }));
+    // b.hi .
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.bind(l); e.jcc(Cond::A, l); }, { 0x54000008 }));
+    // cbz x8, .
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.bind(l); e.jump_if_zero(Reg::A, l); }, { 0xB4000008 }));
+    // cbnz x8, .+8; b .-4
+    check(is([](A64Emitter& e) { e.restart(true); auto l = e.new_label(); e.bind(l); e.jump_if_zero(Reg::A, l); }, { 0xB5000048, 0x17FFFFFF }));
+    // b.hi .+8; b .-4
+    check(is([](A64Emitter& e) { e.restart(true); auto l = e.new_label(); e.bind(l); e.jcc(Cond::BE, l); }, { 0x54000048, 0x17FFFFFF }));
+    // stp x29, x30, [sp, #-16]!; mov x29, sp; mov x11, x0; mov x8, x1
+    check(is([](A64Emitter& e) { e.enter(); }, { 0xA9BF7BFD, 0x910003FD, 0xAA0003EB, 0xAA0103E8 }));
+    // mov x0, x8; ldp x29, x30, [sp], #16; ret
+    check(is([](A64Emitter& e) { e.leave(); }, { 0xAA0803E0, 0xA8C17BFD, 0xD65F03C0 }));
+    // A conditional branch reaches 2^18 instructions; beyond that only the far form does.
+    auto over = [](bool far_branches, int between) {
+        A64Emitter e;
+        e.restart(far_branches);
+        const auto l = e.new_label();
+        e.jcc(Cond::E, l);
+        for (int i = 0; i < between; ++i) e.neg(Reg::A);
+        e.bind(l);
+        return e.resolve();
+    };
+    check(over(false, 262142) && !over(false, 262143) && over(true, 262143));
 }
 
 // Every arithmetic, compare and branch template on every pair of values around the edges of the

@@ -52,7 +52,16 @@
     <ClInclude Include="Jit.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="JitMemory.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="JitOps.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="X64Emitter.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="A64Emitter.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="NumericOps.h">

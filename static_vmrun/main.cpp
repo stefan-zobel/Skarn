@@ -254,9 +254,9 @@ void print_usage() {
                  "               FIELD, so the object is never built. Codegen-only (same values),\n"
                  "               OFF by default, and dependent on inlining. --sroa-max-fields N\n"
                  "               caps the field count it will dissolve; 0 dissolves nothing\n"
-                 "  --jit        EXPERIMENTAL, Windows x64 only: translate the program's arithmetic,\n"
-                 "               field accesses, calls and small allocations to machine code. Also\n"
-                 "               valid with --run-bytecode. --jit-stress translates every supported\n"
+                 "  --jit        EXPERIMENTAL, Windows x64 and macOS arm64 only: translate the program's\n"
+                 "               arithmetic, field accesses, calls and small allocations to machine code.\n"
+                 "               Also valid with --run-bytecode. --jit-stress translates every supported\n"
                  "               instruction on its own (slow, for testing), --jit-report prints a\n"
                  "               tally to standard error\n";
 }
@@ -450,7 +450,7 @@ int main(int argc, char** argv) {
             sroa_on = false; sroa_given = true;
         } else if (arg == "--jit" || arg == "--jit-stress") {
             if (!SKARN_HAS_JIT) {
-                std::cerr << "error: " << arg << " is available on Windows x64 only\n";
+                std::cerr << "error: " << arg << " is available on Windows x64 and macOS arm64 only\n";
                 return 2;
             }
             set_jit_mode(arg == "--jit" ? JitMode::On : JitMode::Stress);

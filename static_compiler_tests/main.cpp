@@ -14686,8 +14686,8 @@ int main(int argc, char** argv) {
     // so `--sroa` is what runs the load-bearing sweep for it. Scanned, not
     // parsed positionally, for the same reason as the inline flags.
     bool sroa_mode = false;
-    // The baseline translator (Windows x64): `--jit` / `--jit-stress` run every bytecode test and
-    // the whole differential through generated code. Scanned like the flags above.
+    // The baseline translator (Windows x64, macOS arm64): `--jit` / `--jit-stress` run every
+    // bytecode test and the whole differential through generated code. Scanned like the flags above.
     JitMode jit_mode = JitMode::Off;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -14701,7 +14701,7 @@ int main(int argc, char** argv) {
     svc::set_inline_calls(inline_mode);
     svc::set_sroa(sroa_mode);
     if (jit_mode != JitMode::Off && !SKARN_HAS_JIT) {
-        std::cout << "--jit and --jit-stress are available on Windows x64 only\n";
+        std::cout << "--jit and --jit-stress are available on Windows x64 and macOS arm64 only\n";
         return 2;
     }
     set_jit_mode(jit_mode);

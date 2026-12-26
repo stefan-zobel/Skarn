@@ -70,6 +70,9 @@ compiler, the driver and the test programs include its headers and link it.
 | `Opcodes.h` | the instruction set: `OpCode`, `Layout`, `OpList[]`, bytecode version numbers |
 | `Interpreter.h` | the dispatch loop `run_switch_loop` and its fault wrapper `run_switch` |
 | `NumericOps.h` | promoting arithmetic helpers used by the loop |
+| `Jit.h` | the optional baseline translator to machine code: one template per opcode |
+| `JitOps.h`, `X64Emitter.h`, `A64Emitter.h` | the machine operations the templates are written in, and their encoders for x64 and arm64 |
+| `JitMemory.h` | the executable memory the translated code lives in |
 | `Context.h`, `VM.h` | the per-execution interpreter state and the tables it reaches |
 | `VM_Resources.h` | the register, return, frame-size and closure stacks |
 | `Heap.h` | object headers and the copying collector |
@@ -707,6 +710,27 @@ with the default `/sdl` and whole-program optimization settings. The fault frame
 separate, non-inlined function: on Windows because a handler inside the loop would force that state back
 into memory, and on POSIX because `sigsetjmp` returns twice, which would leave the caller's own variables
 indeterminate if the two were inlined together.
+
+## Baseline translator
+
+`skarnvm --jit` translates a program to machine code before it runs. It is experimental, off by default, and
+exists for Windows x64 and macOS arm64. `--jit-stress` returns to the interpreter after every instruction, for
+testing, and `--jit-report` prints a tally to standard error.
+
+- **One template per opcode, shared by both machines.** `Jit.h` writes each template once, in the operations
+  and register roles of `JitOps.h`; `X64Emitter.h` and `A64Emitter.h` encode them.
+- **Every value stays in the register window**, and calls write the same stacks the interpreter writes. The
+  collector finds its roots where it always does, so generated code needs no stack maps.
+- **What a template cannot do goes back to the interpreter**, which executes exactly that instruction: an
+  opcode without a template, an operand of an unexpected type, every fault, a stack that must grow, a heap
+  that is full. Generated code calls C++ only for map operations that neither allocate nor raise. Results and
+  error messages are therefore those of the interpreter.
+- **Executable memory** is never writable and executable at once. On macOS it is mapped with `MAP_JIT`; a
+  program signed for the hardened runtime needs the entitlement `com.apple.security.cs.allow-jit`. If the
+  memory cannot be had, the program is interpreted.
+- Only the program itself is translated; tasks and actors are interpreted.
+
+`tests/run_jit_checks.py` runs whole programs interpreted and translated and compares their results.
 
 ## Invariants
 

@@ -10,30 +10,34 @@
 #include <memory>
 #include <vector>
 
-#ifdef _MSC_VER
-#  include <intrin.h>        // __cpuidex
-#endif
-
 #include "Platform.h"
 #include "Context.h"
 #include "Execute.h"        // JitMode, JitStats, SKARN_HAS_JIT
 #include "FunctionTable.h"
 #include "Heap.h"
 #include "Instruction.h"
+#include "JitMemory.h"     // CodeMemory
 #include "NativeRegistry.h"
 #include "Opcodes.h"
 #include "TypeUniverse.h"
 #include "Value.h"
 #include "VM.h"
 #include "VM_Resources.h"
-#include "X64Emitter.h"
+#if defined(__aarch64__)
+#  include "A64Emitter.h"
+#else
+#  include "X64Emitter.h"
+#endif
 #include "opcodes/op_bytes.h" // BYTES_SLOT_*
 #include "opcodes/op_map.h"   // MAP_SLOT_*, map_find, map_try_set, map_next
 #include "opcodes/op_vec.h"   // VEC_SLOT_*
 
 // =============================================================================
-// Jit.h -- a baseline x86-64 translator: one fixed instruction template per opcode.
-// EXPERIMENTAL, Windows x64 only, off unless set_jit_mode() asks for it.
+// Jit.h -- a baseline translator to machine code: one fixed template per opcode.
+// EXPERIMENTAL, for Windows x64 and macOS arm64, off unless set_jit_mode() asks for it.
+//
+// The templates are the same on both machines. They are written in the operations and the
+// register roles of JitOps.h, which X64Emitter.h and A64Emitter.h encode.
 //
 // THREE RULES carry the design:
 //
@@ -46,17 +50,19 @@
 //     is a SIDE EXIT: it hands the cursors and the instruction index back, and the interpreter
 //     executes exactly that instruction. That covers an unsupported opcode, an operand of an
 //     unexpected type, every fault (so the interpreter raises its ordinary located one), a
-//     stack that must grow and a heap that is full. NEW_STRUCT does allocate, but only by moving the bump cursor when
-//     the object fits. What it does call are the map helpers (MapCall): noexcept functions that
-//     neither allocate nor raise and that answer "the interpreter must do it" instead. Hence
-//     no safepoint and no C++ exception ever has a generated frame below it.
+//     stack that must grow and a heap that is full. NEW_STRUCT does allocate, but only by moving
+//     the bump cursor when the object fits. What it does call are the map helpers (MapCall):
+//     noexcept functions that neither allocate nor raise and that answer "the interpreter must
+//     do it" instead. Hence no safepoint and no C++ exception ever has a generated frame below
+//     it.
 //
-//  3. GENERATED CODE IS A LEAF: it uses volatile registers only and never moves rsp. Windows
-//     unwinds a function without unwind data as a leaf whose return address is at [rsp],
-//     which is exactly true here -- so a hardware fault inside generated code still reaches
-//     the __try in run_switch without any registered unwind table. The one exception is the
-//     call thunk (emit_call_thunk), through which every call to C++ passes. It moves rsp and
-//     is therefore the one routine with registered unwind data.
+//  3. A HARDWARE FAULT INSIDE GENERATED CODE STILL REACHES run_switch. On Windows that is its
+//     __try: generated code is a LEAF, using volatile registers only and never moving rsp, and
+//     Windows unwinds a function without unwind data as a leaf whose return address is at
+//     [rsp]. The one exception is the call thunk (emit_call_thunk), through which every call to
+//     C++ passes; it moves rsp and is therefore the one routine with registered unwind data.
+//     On macOS a fault is a signal and leaves by siglongjmp, which unwinds nothing. There
+//     generated code keeps its return address in an ordinary frame record.
 //
 // HOW CONTROL GETS IN. execute() runs a private copy of the bytecode. At a function's first
 // instruction and at a loop's head that copy holds JIT_ENTRY_OPCODE instead of the original
@@ -68,12 +74,11 @@
 // DOUBLES need no type check of their own. Every Value that is not a Double has the bit
 // pattern of a NaN, so an operand of another type makes a result or a comparison unordered,
 // just as a NaN does -- and all of that is one side exit. It is needed for a NaN result
-// anyway: the one x86 produces has the bits of an Int, and only the interpreter's
-// Value::fromDouble makes it the canonical one.
+// anyway: the processor's own NaN may have the bits of another type (x86's has those of an
+// Int), and only the interpreter's Value::fromDouble makes it the canonical one.
 //
-// Register use: rcx = JitState*, rdx = window, r8 = return-stack cursor, r9 = return depth,
-// r11 = the Int tag; rax, r10, xmm0 and xmm1 are scratch, and a template may use r11 if it
-// restores it (a side exit need not). xmm4 = Undefined twice, xmm5 = 0.0. The current frame size is known statically
+// Register use: the roles are listed in JitOps.h. A template may use Tag as a third scratch
+// register if it restores it (a side exit need not). The current frame size is known statically
 // (every instruction belongs to one function), and the frame-size and closure cursors follow
 // from the depth.
 // =============================================================================
@@ -181,7 +186,7 @@ public:
         if (!SKARN_HAS_JIT || mode == JitMode::Off || !vm.fn_table) return nullptr;
         for (size_t f = 0; f < vm.fn_table_size; ++f)
             if (vm.fn_table[f].code_offset >= program_size) return nullptr;
-        if (!cpu_has_bmi2()) return nullptr;
+        if (!CodeMemory::cpu_supported()) return nullptr;
         const auto t0 = std::chrono::steady_clock::now();
         std::unique_ptr<JitCode> jc(new JitCode(padded, program_size, top_frame_size, vm, res, natives));
         for (size_t f = 0; f < vm.fn_table_size; ++f)     // two functions at one place
@@ -190,6 +195,11 @@ public:
         jc->select(mode);
         if (jc->entry_points_.empty()) return nullptr;
         jc->translate();
+        if (!jc->em_.resolve()) {                         // too large for the short branches
+            jc->em_.restart(/*far_branches=*/true);
+            jc->translate();
+            if (!jc->em_.resolve()) return nullptr;
+        }
         if (!jc->publish()) return nullptr;
         for (const uint32_t i : jc->entry_points_) padded[i] = JIT_ENTRY_OPCODE;
         const auto t1 = std::chrono::steady_clock::now();
@@ -208,10 +218,6 @@ public:
     ~JitCode() {
         g_entries += entries;
         for (size_t o = 0; o < 256; ++o) if (exits_[o]) g_exits[o] += exits_[o];
-#if SKARN_HAS_JIT
-        if (unwind_registered_) RtlDeleteFunctionTable(&unwind_);
-        if (code_) VirtualFree(code_, 0, MEM_RELEASE);
-#endif
     }
     JitCode(const JitCode&)            = delete;
     JitCode& operator=(const JitCode&) = delete;
@@ -224,7 +230,7 @@ public:
         state.window_limit = res_.reg_committed_end() - WINDOW_MARGIN;
         state.rsp_limit    = res_.ret_committed_end() - 1;
         if (vm_.heap) state.heap_limit = vm_.heap->bump_limit();       // likewise
-        const uint32_t at = reinterpret_cast<EntryFn>(code_)(&state, native_[index]);
+        const uint32_t at = reinterpret_cast<EntryFn>(const_cast<uint8_t*>(code_.base()))(&state, native_[index]);
         ++exits_[original[at] & 0xFFu];
         return at;
     }
@@ -234,7 +240,14 @@ public:
 
 private:
     using EntryFn = uint32_t (*)(JitState*, const void*);
-    using Label   = X64Emitter::Label;
+#if defined(__aarch64__)
+    using Emitter = A64Emitter;
+#else
+    using Emitter = X64Emitter;
+#endif
+    using Reg     = Emitter::Reg;
+    using Fp      = Emitter::Fp;
+    using Label   = Emitter::Label;
 
     static constexpr uint32_t NONE = 0xFFFFFFFFu;
 
@@ -257,18 +270,14 @@ private:
     std::vector<const void*> native_;        // instruction index -> native address (or its exit stub)
     std::vector<const void*> fn_native_;     // the same by function id; its address is in the code
     uint64_t                 exits_[256]{};  // side exits by the opcode handed back
-    X64Emitter               em_;
+    Emitter                  em_;
     std::vector<Label>       body_, exit_;
     std::vector<uint8_t>     exit_used_;
     std::vector<std::function<void()>> out_of_line_;   // the rarer paths, emitted behind all bodies
     bool                     single_step_ = false;   // Stress: leave after every instruction
     Label                    common_exit_ = 0;
     Label                    call_thunk_ = 0, call_thunk_end_ = 0, unwind_info_ = 0;
-#if SKARN_HAS_JIT
-    RUNTIME_FUNCTION         unwind_{};              // the call thunk's; the system keeps its address
-    bool                     unwind_registered_ = false;
-#endif
-    uint8_t*                 code_      = nullptr;
+    CodeMemory               code_;
     size_t                   code_size_ = 0;
 
     JitCode(const std::vector<uint32_t>& padded, size_t program_size, uint8_t top_frame_size,
@@ -425,16 +434,6 @@ private:
         }
     }
 
-    static bool cpu_has_bmi2() {
-#if SKARN_HAS_JIT
-        int r[4]{};
-        __cpuidex(r, 7, 0);
-        return (r[1] >> 8) & 1;
-#else
-        return false;
-#endif
-    }
-
     // Decide what to translate and where the interpreter may enter.
     void select(JitMode mode) {
         for (size_t i = 0; i < n_; ++i) translated_[i] = supported(i);
@@ -476,8 +475,8 @@ private:
     static uint64_t bits(Value v) { return std::bit_cast<uint64_t>(v); }
     static int32_t  slot(uint32_t r) { return static_cast<int32_t>(r * sizeof(Value)); }
 
-    void load(Reg r, uint32_t vreg)  { em_.load(r, Reg::rdx, slot(vreg)); }
-    void store(uint32_t vreg, Reg r) { em_.store(Reg::rdx, slot(vreg), r); }
+    void load(Reg r, uint32_t vreg)  { em_.load(r, Reg::Window, slot(vreg)); }
+    void store(uint32_t vreg, Reg r) { em_.store(Reg::Window, slot(vreg), r); }
 
     #define JIT_STATE(field) static_cast<int32_t>(offsetof(JitState, field))
 
@@ -488,91 +487,86 @@ private:
     static_assert(sizeof(GcObject) == 8);
 
     static uint64_t pointer_tag() { return bits(Value::fromPtr(nullptr)); }
-    void restore_int_tag()        { em_.mov_imm64(Reg::r11, bits(Value::fromSigned48(0))); }
-    void sign_extend(Reg r)       { em_.shift(Shift::Shl, r, 16); em_.shift(Shift::Sar, r, 16); }
+    void restore_int_tag()        { em_.mov_imm64(Reg::Tag, bits(Value::fromSigned48(0))); }
+    void sign_extend(Reg r)       { em_.sign48(r); }
 
-    // rax = the payload address of the heap object in vreg; to `other` if it holds no pointer.
+    // A = the payload address of the heap object in vreg; to `other` if it holds no pointer.
     void object(uint32_t vreg, Label other) {
-        load(Reg::rax, vreg);
-        em_.mov_imm64(Reg::r10, pointer_tag());
-        em_.alu(Alu::Xor, Reg::rax, Reg::r10);            // a pointer's tag cancels out ...
-        em_.mov(Reg::r10, Reg::rax);
-        em_.shift(Shift::Shr, Reg::r10, 48);              // ... any other leaves a bit up there
-        em_.jcc(Cond::NE, other);
+        load(Reg::A, vreg);
+        em_.mov_imm64(Reg::B, pointer_tag());
+        em_.alu(Alu::Xor, Reg::A, Reg::B);            // a pointer's tag cancels out ...
+        em_.mov(Reg::B, Reg::A);
+        em_.shift(Shift::Shr, Reg::B, 48);                // ... any other leaves a bit up there
+        em_.jump_if_not_zero(Reg::B, other);
     }
     void require_kind(uint8_t kind, Label other) {
-        em_.cmp_byte_mem(Reg::rax, KIND, kind);
+        em_.cmp_byte_mem(Reg::A, KIND, kind);
         em_.jcc(Cond::NE, other);
     }
 
-    // rax = element address base, r10 = the index, for the array or vector in `coll`. Any other
+    // A = element address base, B = the index, for the array or vector in `coll`. Any other
     // receiver and any index out of bounds goes back to the interpreter.
     void element(size_t i, uint32_t coll, uint32_t index, Label other) {
         const Label vec = em_.new_label(), check = em_.new_label();
         object(coll, side_exit(i));
-        load(Reg::r10, index);
-        sign_extend(Reg::r10);
-        em_.cmp_byte_mem(Reg::rax, KIND, GcObject::KIND_ARRAY);
+        load(Reg::B, index);
+        sign_extend(Reg::B);
+        em_.cmp_byte_mem(Reg::A, KIND, GcObject::KIND_ARRAY);
         em_.jcc(Cond::NE, vec);
-        em_.load32(Reg::r11, Reg::rax, SIZE);
-        em_.shift(Shift::Shr, Reg::r11, 3);               // bytes -> slots
+        em_.load32(Reg::Tag, Reg::A, SIZE);
+        em_.shift(Shift::Shr, Reg::Tag, 3);               // bytes -> slots
         em_.jmp(check);
         em_.bind(vec);
         require_kind(GcObject::KIND_VEC, other);
-        em_.load(Reg::r11, Reg::rax, slot(VEC_SLOT_COUNT));
-        sign_extend(Reg::r11);
-        em_.load(Reg::rax, Reg::rax, slot(VEC_SLOT_BACKING));
-        em_.shift(Shift::Shl, Reg::rax, 16);              // strip the pointer tag
-        em_.shift(Shift::Shr, Reg::rax, 16);
+        em_.load(Reg::Tag, Reg::A, slot(VEC_SLOT_COUNT));
+        sign_extend(Reg::Tag);
+        em_.load(Reg::A, Reg::A, slot(VEC_SLOT_BACKING));
+        em_.low48(Reg::A);
         em_.bind(check);
-        em_.alu(Alu::Cmp, Reg::r10, Reg::r11);            // unsigned: a negative index fails too
+        em_.alu(Alu::Cmp, Reg::B, Reg::Tag);            // unsigned: a negative index fails too
         em_.jcc(Cond::AE, side_exit(i));
     }
 
-    // For ARRAY_GET and ARRAY_SET on a byte buffer, where element() went to `other`: rax = its
-    // header and r10 = the index. Leaves rax = the address of the byte.
+    // For ARRAY_GET and ARRAY_SET on a byte buffer, where element() went to `other`: A = its
+    // header and B = the index. Leaves A = the address of the byte.
     void byte_element(size_t i) {
         require_kind(GcObject::KIND_BYTES, side_exit(i));
-        em_.load(Reg::r11, Reg::rax, slot(BYTES_SLOT_COUNT));
-        sign_extend(Reg::r11);
-        em_.alu(Alu::Cmp, Reg::r10, Reg::r11);            // before the backing is followed
+        em_.load(Reg::Tag, Reg::A, slot(BYTES_SLOT_COUNT));
+        sign_extend(Reg::Tag);
+        em_.alu(Alu::Cmp, Reg::B, Reg::Tag);            // before the backing is followed
         em_.jcc(Cond::AE, side_exit(i));
-        em_.load(Reg::rax, Reg::rax, slot(BYTES_SLOT_BACKING));
-        em_.shift(Shift::Shl, Reg::rax, 16);
-        em_.shift(Shift::Shr, Reg::rax, 16);
-        em_.alu(Alu::Add, Reg::rax, Reg::r10);
+        em_.load(Reg::A, Reg::A, slot(BYTES_SLOT_BACKING));
+        em_.low48(Reg::A);
+        em_.alu(Alu::Add, Reg::A, Reg::B);
     }
 
-    // For the byte buffer whose header is in rax: r10 = its count, r11 = its bytes. The flags
+    // For the byte buffer whose header is in A: B = its count, Tag = its bytes. The flags
     // tell whether the count is zero.
     void byte_buffer(size_t i) {
         require_kind(GcObject::KIND_BYTES, side_exit(i));
-        em_.load(Reg::r11, Reg::rax, slot(BYTES_SLOT_BACKING));
-        em_.shift(Shift::Shl, Reg::r11, 16);
-        em_.shift(Shift::Shr, Reg::r11, 16);
-        em_.load(Reg::r10, Reg::rax, slot(BYTES_SLOT_COUNT));
-        em_.shift(Shift::Shl, Reg::r10, 16);
-        em_.shift(Shift::Shr, Reg::r10, 16);
+        em_.load(Reg::Tag, Reg::A, slot(BYTES_SLOT_BACKING));
+        em_.low48(Reg::Tag);
+        em_.load(Reg::B, Reg::A, slot(BYTES_SLOT_COUNT));
+        em_.low48(Reg::B);
     }
 
-    // rd = the byte in rax as an Int.
+    // rd = the byte in A as an Int.
     void store_byte_value(uint32_t rd) {
         restore_int_tag();
-        em_.alu(Alu::Or, Reg::rax, Reg::r11);
-        store(rd, Reg::rax);
+        em_.alu(Alu::Or, Reg::A, Reg::Tag);
+        store(rd, Reg::A);
     }
 
-    // For the vector in `vreg`: rax = its header, r10 = its count in bytes, r11 = its elements.
+    // For the vector in `vreg`: A = its header, B = its count in bytes, Tag = its elements.
     // The flags tell whether the count is zero. Any other object goes to `other`.
     void vector(size_t i, uint32_t vreg, Label other) {
         object(vreg, side_exit(i));
         require_kind(GcObject::KIND_VEC, other);
-        em_.load(Reg::r11, Reg::rax, slot(VEC_SLOT_BACKING));
-        em_.shift(Shift::Shl, Reg::r11, 16);
-        em_.shift(Shift::Shr, Reg::r11, 16);
-        em_.load(Reg::r10, Reg::rax, slot(VEC_SLOT_COUNT));
-        em_.shift(Shift::Shl, Reg::r10, 16);              // strips the tag ...
-        em_.shift(Shift::Shr, Reg::r10, 13);              // ... and leaves eight times the count
+        em_.load(Reg::Tag, Reg::A, slot(VEC_SLOT_BACKING));
+        em_.low48(Reg::Tag);
+        em_.load(Reg::B, Reg::A, slot(VEC_SLOT_COUNT));
+        em_.shift(Shift::Shl, Reg::B, 16);              // strips the tag ...
+        em_.shift(Shift::Shr, Reg::B, 13);              // ... and leaves eight times the count
     }
 
     static uint64_t header(uint8_t kind, uint32_t size, uint16_t pad = 0) {
@@ -584,62 +578,61 @@ private:
         return std::bit_cast<uint64_t>(head);
     }
 
-    // Take `total` bytes for `objects` objects from the heap: rax = where they start. A full
+    // Take `total` bytes for `objects` objects from the heap: A = where they start. A full
     // heap goes back to the interpreter, which collects.
     void reserve(size_t i, int32_t total, int32_t objects) {
-        em_.load(Reg::r10, Reg::rcx, JIT_STATE(heap_cursor));
-        em_.load(Reg::rax, Reg::r10, 0);
-        em_.lea(Reg::r11, Reg::rax, total);
-        em_.alu_mem(Alu::Cmp, Reg::r11, Reg::rcx, JIT_STATE(heap_limit));
+        em_.load(Reg::B, Reg::State, JIT_STATE(heap_cursor));
+        em_.load(Reg::A, Reg::B, 0);
+        em_.lea(Reg::Tag, Reg::A, total);
+        em_.alu_mem(Alu::Cmp, Reg::Tag, Reg::State, JIT_STATE(heap_limit));
         em_.jcc(Cond::A, side_exit(i));
-        em_.store(Reg::r10, 0, Reg::r11);
-        em_.load(Reg::r10, Reg::rcx, JIT_STATE(objects_alloced));
-        em_.add_mem_imm(Reg::r10, 0, objects);
-        em_.load(Reg::r10, Reg::rcx, JIT_STATE(bytes_alloced));
-        em_.add_mem_imm(Reg::r10, 0, total);
+        em_.store(Reg::B, 0, Reg::Tag);
+        em_.load(Reg::B, Reg::State, JIT_STATE(objects_alloced));
+        em_.add_mem_imm(Reg::B, 0, objects);
+        em_.load(Reg::B, Reg::State, JIT_STATE(bytes_alloced));
+        em_.add_mem_imm(Reg::B, 0, total);
     }
 
-    // rax = the start of a growable buffer's two objects, its header and right behind it the
+    // A = the start of a growable buffer's two objects, its header and right behind it the
     // backing, which is complete. Fill in the header, count 0, and leave the buffer in rd.
     static constexpr int32_t BUFFER_HEADER = static_cast<int32_t>(sizeof(GcObject) + VEC_HDR_SLOTS * sizeof(Value));
     void buffer_header(uint8_t kind, uint32_t rd) {
         static_assert(VEC_HDR_SLOTS == BYTES_HDR_SLOTS && VEC_SLOT_BACKING == BYTES_SLOT_BACKING);
-        em_.mov_imm64(Reg::r11, header(kind, VEC_HDR_SLOTS * sizeof(Value)));
-        em_.store(Reg::rax, 0, Reg::r11);
-        em_.alu_imm(Alu::Add, Reg::rax, sizeof(GcObject));
-        em_.mov_imm64(Reg::r11, pointer_tag());
-        em_.lea(Reg::r10, Reg::rax, BUFFER_HEADER);
-        em_.alu(Alu::Or, Reg::r10, Reg::r11);
-        em_.store(Reg::rax, slot(VEC_SLOT_BACKING), Reg::r10);
-        em_.mov(Reg::r10, Reg::r11);
+        em_.mov_imm64(Reg::Tag, header(kind, VEC_HDR_SLOTS * sizeof(Value)));
+        em_.store(Reg::A, 0, Reg::Tag);
+        em_.alu_imm(Alu::Add, Reg::A, sizeof(GcObject));
+        em_.mov_imm64(Reg::Tag, pointer_tag());
+        em_.lea(Reg::B, Reg::A, BUFFER_HEADER);
+        em_.alu(Alu::Or, Reg::B, Reg::Tag);
+        em_.store(Reg::A, slot(VEC_SLOT_BACKING), Reg::B);
+        em_.mov(Reg::B, Reg::Tag);
         restore_int_tag();
-        em_.store(Reg::rax, slot(VEC_SLOT_COUNT), Reg::r11);
-        em_.alu(Alu::Or, Reg::rax, Reg::r10);
-        store(rd, Reg::rax);
+        em_.store(Reg::A, slot(VEC_SLOT_COUNT), Reg::Tag);
+        em_.alu(Alu::Or, Reg::A, Reg::B);
+        store(rd, Reg::A);
     }
 
-    // xmm0 is a finished result that may be -0.0, which Value::fromDouble makes 0.0.
-    void normalize_zero() { em_.sse(Sse::Add, Xmm::x0, Xmm::x5); }
+    // F0 is a finished result that may be -0.0, which Value::fromDouble makes 0.0.
+    void normalize_zero() { em_.fp(FpOp::Add, Fp::F0, Fp::Zero); }
     void store_double(size_t i, uint32_t rd) {
-        em_.ucomisd(Xmm::x0, Xmm::x0);
+        em_.fcmp(Fp::F0, Fp::F0);
         em_.jcc(Cond::P, side_exit(i));                   // a NaN, or an operand was no Double
-        em_.movsd_store(Reg::rdx, slot(rd), Xmm::x0);
+        em_.store_fp(Reg::Window, slot(rd), Fp::F0);
     }
 
-    // rax holds a result whose low 48 bits are right: box it as an Int (this is the wrap).
+    // A holds a result whose low 48 bits are right: box it as an Int (this is the wrap).
     void box_int() {
-        em_.shift(Shift::Shl, Reg::rax, 16);
-        em_.shift(Shift::Shr, Reg::rax, 16);
-        em_.alu(Alu::Or, Reg::rax, Reg::r11);
+        em_.low48(Reg::A);
+        em_.alu(Alu::Or, Reg::A, Reg::Tag);
     }
 
     // Compare two Ints: shifting the tag out leaves the sign in bit 63, so the order holds.
     void compare(uint32_t a, uint32_t b) {
-        load(Reg::rax, a);
-        load(Reg::r10, b);
-        em_.shift(Shift::Shl, Reg::rax, 16);
-        em_.shift(Shift::Shl, Reg::r10, 16);
-        em_.alu(Alu::Cmp, Reg::rax, Reg::r10);
+        load(Reg::A, a);
+        load(Reg::B, b);
+        em_.shift(Shift::Shl, Reg::A, 16);
+        em_.shift(Shift::Shl, Reg::B, 16);
+        em_.alu(Alu::Cmp, Reg::A, Reg::B);
     }
 
     Label side_exit(size_t i) { exit_used_[i] = 1; return exit_[i]; }
@@ -648,8 +641,8 @@ private:
     void clear_slots(uint32_t from, uint32_t to) {
         if (from >= to) return;
         uint32_t r = from;
-        for (; r + 2 <= to; r += 2) em_.movups_store(Reg::rdx, slot(r), Xmm::x4);
-        if (r < to) em_.movsd_store(Reg::rdx, slot(r), Xmm::x4);
+        for (; r + 2 <= to; r += 2) em_.store_fp2(Reg::Window, slot(r), Fp::Undef);
+        if (r < to) em_.store_fp(Reg::Window, slot(r), Fp::Undef);
     }
 
     void translate() {
@@ -662,13 +655,12 @@ private:
         call_thunk_end_ = em_.new_label();
         unwind_info_    = em_.new_label();
 
-        // Entry thunk: uint32_t (JitState* rcx, const void* target rdx).
-        em_.mov(Reg::rax, Reg::rdx);
-        em_.load(Reg::rdx, Reg::rcx, JIT_STATE(window));
-        em_.load(Reg::r8,  Reg::rcx, JIT_STATE(rsp));
-        em_.load(Reg::r9,  Reg::rcx, JIT_STATE(depth));
+        em_.enter();                     // uint32_t (JitState*, const void* target): State, and A = target
+        em_.load(Reg::Window, Reg::State, JIT_STATE(window));
+        em_.load(Reg::Frames,  Reg::State, JIT_STATE(rsp));
+        em_.load(Reg::Depth,  Reg::State, JIT_STATE(depth));
         load_constants();
-        em_.jmp_reg(Reg::rax);
+        em_.jmp_reg(Reg::A);
 
         for (size_t i = 0; i < n_; ++i) {
             if (!translated_[i]) continue;
@@ -682,22 +674,22 @@ private:
         for (size_t i = 0; i < total; ++i) {
             if (translated_[i] && !exit_used_[i]) continue;
             em_.bind(exit_[i]);
-            em_.mov_eax_imm32(static_cast<uint32_t>(i));
+            em_.mov_a_imm32(static_cast<uint32_t>(i));
             em_.jmp(common_exit_);
         }
         em_.bind(common_exit_);
-        em_.store(Reg::rcx, JIT_STATE(window), Reg::rdx);
-        em_.store(Reg::rcx, JIT_STATE(rsp),    Reg::r8);
-        em_.store(Reg::rcx, JIT_STATE(depth),  Reg::r9);
-        em_.ret();
+        em_.store(Reg::State, JIT_STATE(window), Reg::Window);
+        em_.store(Reg::State, JIT_STATE(rsp),    Reg::Frames);
+        em_.store(Reg::State, JIT_STATE(depth),  Reg::Depth);
+        em_.leave();                     // returning A
         emit_call_thunk();
     }
 
-    void load_constants() {              // r11, xmm4 and xmm5, see the head of this file
-        em_.mov_imm64(Reg::r11, bits(Value()));
-        em_.movq(Xmm::x4, Reg::r11);
-        em_.dup_low(Xmm::x4);
-        em_.xor_xmm(Xmm::x5);
+    void load_constants() {              // Tag, Undef and Zero, see the head of this file
+        em_.mov_imm64(Reg::Tag, bits(Value()));
+        em_.move_bits(Fp::Undef, Reg::Tag);
+        em_.dup_low(Fp::Undef);
+        em_.fp_zero(Fp::Zero);
         restore_int_tag();
     }
 
@@ -709,72 +701,66 @@ private:
             return true;
 
         case OpCode::LOAD_CONST:
-            em_.mov_imm64(Reg::rax, bits(Value::fromSigned48(in.c2.cnst)));
-            store(in.c2.rd, Reg::rax);
+            em_.mov_imm64(Reg::A, bits(Value::fromSigned48(in.c2.cnst)));
+            store(in.c2.rd, Reg::A);
             return true;
         case OpCode::LOAD_CONST_WIDE:
-            load(Reg::rax, in.wide.rd);
-            em_.shift(Shift::Shl, Reg::rax, 16);
-            em_.alu_imm(Alu::Or, Reg::rax, static_cast<int32_t>(in.wide.payload));
+            load(Reg::A, in.wide.rd);
+            em_.shift(Shift::Shl, Reg::A, 16);
+            em_.alu_imm(Alu::Or, Reg::A, static_cast<int32_t>(in.wide.payload));
             box_int();
-            store(in.wide.rd, Reg::rax);
+            store(in.wide.rd, Reg::A);
             return true;
         case OpCode::LOAD_CONST_POOL:     // the pool is immutable and holds no heap pointer
-            em_.mov_imm64(Reg::rax, bits(vm_.const_pool[static_cast<uint16_t>(in.c2.cnst)]));
-            store(in.c2.rd, Reg::rax);
+            em_.mov_imm64(Reg::A, bits(vm_.const_pool[static_cast<uint16_t>(in.c2.cnst)]));
+            store(in.c2.rd, Reg::A);
             return true;
 
         case OpCode::MOV:
-            load(Reg::rax, in.r6.ra);
-            store(in.r6.rd, Reg::rax);
+            load(Reg::A, in.r6.ra);
+            store(in.r6.rd, Reg::A);
             return true;
         case OpCode::MOV_TAKE:
-            load(Reg::rax, in.r6.ra);
-            store(in.r6.rd, Reg::rax);
-            em_.mov_imm64(Reg::rax, bits(Value()));
-            store(in.r6.ra, Reg::rax);
+            load(Reg::A, in.r6.ra);
+            store(in.r6.rd, Reg::A);
+            em_.mov_imm64(Reg::A, bits(Value()));
+            store(in.r6.ra, Reg::A);
             return true;
 
         // The low 48 bits of a sum, difference or product depend only on the operands' low 48
         // bits, so the tags may take part in the arithmetic; boxing discards what they caused.
         case OpCode::ADD_INT:
-            load(Reg::rax, in.r6.ra);
-            em_.alu_mem(Alu::Add, Reg::rax, Reg::rdx, slot(in.r6.rb));
-            box_int(); store(in.r6.rd, Reg::rax);
+            load(Reg::A, in.r6.ra);
+            em_.alu_mem(Alu::Add, Reg::A, Reg::Window, slot(in.r6.rb));
+            box_int(); store(in.r6.rd, Reg::A);
             return true;
         case OpCode::SUB_INT:
-            load(Reg::rax, in.r6.ra);
-            em_.alu_mem(Alu::Sub, Reg::rax, Reg::rdx, slot(in.r6.rb));
-            box_int(); store(in.r6.rd, Reg::rax);
+            load(Reg::A, in.r6.ra);
+            em_.alu_mem(Alu::Sub, Reg::A, Reg::Window, slot(in.r6.rb));
+            box_int(); store(in.r6.rd, Reg::A);
             return true;
         case OpCode::MUL_INT:
-            load(Reg::rax, in.r6.ra);
-            em_.imul_mem(Reg::rax, Reg::rdx, slot(in.r6.rb));
-            box_int(); store(in.r6.rd, Reg::rax);
+            load(Reg::A, in.r6.ra);
+            em_.mul_mem(Reg::A, Reg::Window, slot(in.r6.rb));
+            box_int(); store(in.r6.rd, Reg::A);
             return true;
         case OpCode::INCR:
         case OpCode::DECR:
-            load(Reg::rax, in.c2.rd);
-            em_.alu_imm(op(i) == OpCode::INCR ? Alu::Add : Alu::Sub, Reg::rax, 1);
-            box_int(); store(in.c2.rd, Reg::rax);
+            load(Reg::A, in.c2.rd);
+            em_.alu_imm(op(i) == OpCode::INCR ? Alu::Add : Alu::Sub, Reg::A, 1);
+            box_int(); store(in.c2.rd, Reg::A);
             return true;
 
         case OpCode::DIV_INT:
         case OpCode::MOD_INT:
-            load(Reg::r10, in.r6.rb);
-            em_.shift(Shift::Shl, Reg::r10, 16);
-            em_.shift(Shift::Sar, Reg::r10, 16);              // sets ZF from the divisor
-            em_.jcc(Cond::E, side_exit(i));                   // the interpreter raises the fault
-            load(Reg::rax, in.r6.ra);
-            em_.shift(Shift::Shl, Reg::rax, 16);
-            em_.shift(Shift::Sar, Reg::rax, 16);
-            em_.mov(Reg::r11, Reg::rdx);                      // idiv takes rdx: park the window
-            em_.cqo();
-            em_.idiv(Reg::r10);                               // 64-bit, so MIN_48 / -1 cannot trap
-            if (op(i) == OpCode::MOD_INT) em_.mov(Reg::rax, Reg::rdx);
-            em_.mov(Reg::rdx, Reg::r11);
+            load(Reg::B, in.r6.rb);
+            em_.sign48(Reg::B);
+            em_.jump_if_zero(Reg::B, side_exit(i));                 // the interpreter raises the fault
+            load(Reg::A, in.r6.ra);
+            em_.sign48(Reg::A);
+            em_.divide(op(i) == OpCode::MOD_INT);             // 64-bit, so MIN_48 / -1 cannot trap
             restore_int_tag();
-            box_int(); store(in.r6.rd, Reg::rax);
+            box_int(); store(in.r6.rd, Reg::A);
             return true;
 
         case OpCode::SET_EQ: return set(in, Cond::E);
@@ -786,7 +772,7 @@ private:
             return false;
         case OpCode::BT:
         case OpCode::BF:
-            em_.test_byte_mem(Reg::rdx, slot(in.b1.ra), 1);
+            em_.test_byte_mem(Reg::Window, slot(in.b1.ra), 1);
             em_.jcc(op(i) == OpCode::BT ? Cond::NE : Cond::E, native(branch_target(i)));
             return true;
         case OpCode::BEQ_INT: return branch(i, Cond::E);
@@ -805,13 +791,13 @@ private:
             check_stacks(i);
             object(frame_of[i], side_exit(i));
             require_kind(GcObject::KIND_OBJECT, side_exit(i));
-            em_.load16(Reg::r10, Reg::rax, PAD);
-            em_.alu_imm(Alu::Cmp, Reg::r10, static_cast<int32_t>(vm_.trait_table_width - BUILTIN_COUNT));
+            em_.load16(Reg::B, Reg::A, PAD);
+            em_.alu_imm(Alu::Cmp, Reg::B, static_cast<int32_t>(vm_.trait_table_width - BUILTIN_COUNT));
             em_.jcc(Cond::AE, side_exit(i));
             const uint16_t* row = vm_.trait_table + static_cast<size_t>(in.prop_slot()) * vm_.trait_table_width;
-            em_.mov_imm64(Reg::rax, reinterpret_cast<uint64_t>(row + BUILTIN_COUNT));
-            em_.load16_index2(Reg::rax, Reg::rax, Reg::r10);
-            em_.alu_imm(Alu::Cmp, Reg::rax, static_cast<int32_t>(vm_.fn_table_size));
+            em_.mov_imm64(Reg::A, reinterpret_cast<uint64_t>(row + BUILTIN_COUNT));
+            em_.load16_index2(Reg::A, Reg::A, Reg::B);
+            em_.alu_imm(Alu::Cmp, Reg::A, static_cast<int32_t>(vm_.fn_table_size));
             em_.jcc(Cond::AE, side_exit(i));              // also TRAIT_METHOD_NONE
             function_address();
             push_frame(i);
@@ -824,11 +810,11 @@ private:
             check_stacks(i);
             // A function value is tag | id << 8 | marker. With both constants cancelled and the
             // low byte rotated to the top, it is the bare id; anything else is far above any id.
-            load(Reg::rax, in.r6.ra);
-            em_.mov_imm64(Reg::r10, bits(Value::fromFunc(0)));
-            em_.alu(Alu::Xor, Reg::rax, Reg::r10);
-            em_.shift(Shift::Ror, Reg::rax, 8);
-            em_.alu_imm(Alu::Cmp, Reg::rax, static_cast<int32_t>(vm_.fn_table_size));
+            load(Reg::A, in.r6.ra);
+            em_.mov_imm64(Reg::B, bits(Value::fromFunc(0)));
+            em_.alu(Alu::Xor, Reg::A, Reg::B);
+            em_.shift(Shift::Ror, Reg::A, 8);
+            em_.alu_imm(Alu::Cmp, Reg::A, static_cast<int32_t>(vm_.fn_table_size));
             em_.jcc(Cond::AE, closure);
             function_address();
             push_frame(i);
@@ -837,12 +823,12 @@ private:
             em_.bind(closure);
             object(in.r6.ra, side_exit(i));
             require_kind(GcObject::KIND_CLOSURE, side_exit(i));
-            em_.load16(Reg::rax, Reg::rax, PAD);
+            em_.load16(Reg::A, Reg::A, PAD);
             function_address();
             push_frame(i);
-            em_.load(Reg::r10, Reg::rcx, JIT_STATE(current_closure));   // the callee is it now
-            em_.load(Reg::rax, Reg::rdx, slot(in.r6.ra) - slot(frame_of[i]));
-            em_.store(Reg::r10, 0, Reg::rax);
+            em_.load(Reg::B, Reg::State, JIT_STATE(current_closure));   // the callee is it now
+            em_.load(Reg::A, Reg::Window, slot(in.r6.ra) - slot(frame_of[i]));
+            em_.store(Reg::B, 0, Reg::A);
             jump_to_function();
             return false;
         }
@@ -853,79 +839,79 @@ private:
             return false;
         case OpCode::RET:
             clear_slots(1, frame_of[i]);                      // the dying frame, except its result
-            em_.alu_imm(Alu::Sub, Reg::r8, sizeof(ReturnFrame));
-            em_.alu_imm(Alu::Sub, Reg::r9, 1);
-            em_.load(Reg::r10, Reg::rcx, JIT_STATE(closure_base));
-            em_.load_index8(Reg::rax, Reg::r10, Reg::r9);
-            em_.load(Reg::r10, Reg::rcx, JIT_STATE(current_closure));
-            em_.store(Reg::r10, 0, Reg::rax);
+            em_.alu_imm(Alu::Sub, Reg::Frames, sizeof(ReturnFrame));
+            em_.alu_imm(Alu::Sub, Reg::Depth, 1);
+            em_.load(Reg::B, Reg::State, JIT_STATE(closure_base));
+            em_.load_index8(Reg::A, Reg::B, Reg::Depth);
+            em_.load(Reg::B, Reg::State, JIT_STATE(current_closure));
+            em_.store(Reg::B, 0, Reg::A);
             // old_ip is code_base + 4 * index and the table holds 8 bytes per index, so with
             // return_table = table - 2 * code_base the entry sits at return_table + 2 * old_ip.
-            em_.load(Reg::rax, Reg::r8, static_cast<int32_t>(offsetof(ReturnFrame, old_ip)));
-            em_.load(Reg::rdx, Reg::r8, static_cast<int32_t>(offsetof(ReturnFrame, old_window)));
-            em_.load(Reg::r10, Reg::rcx, JIT_STATE(return_table));
-            em_.jmp_index2(Reg::r10, Reg::rax);
+            em_.load(Reg::A, Reg::Frames, static_cast<int32_t>(offsetof(ReturnFrame, old_ip)));
+            em_.load(Reg::Window, Reg::Frames, static_cast<int32_t>(offsetof(ReturnFrame, old_window)));
+            em_.load(Reg::B, Reg::State, JIT_STATE(return_table));
+            em_.jmp_table(Reg::B, Reg::A);
             return false;
 
         case OpCode::AND_INT:             // the equal tags survive an AND and an OR
         case OpCode::OR_INT:
         case OpCode::XOR_INT: {
             const Alu alu = op(i) == OpCode::AND_INT ? Alu::And : op(i) == OpCode::OR_INT ? Alu::Or : Alu::Xor;
-            load(Reg::rax, in.r6.ra);
-            em_.alu_mem(alu, Reg::rax, Reg::rdx, slot(in.r6.rb));
-            if (alu == Alu::Xor) em_.alu(Alu::Or, Reg::rax, Reg::r11);
-            store(in.r6.rd, Reg::rax);
+            load(Reg::A, in.r6.ra);
+            em_.alu_mem(alu, Reg::A, Reg::Window, slot(in.r6.rb));
+            if (alu == Alu::Xor) em_.alu(Alu::Or, Reg::A, Reg::Tag);
+            store(in.r6.rd, Reg::A);
             return true;
         }
         case OpCode::SHL_INT:
         case OpCode::SHR_INT:
         case OpCode::USHR_INT:
-            load(Reg::rax, in.r6.ra);
+            load(Reg::A, in.r6.ra);
             if (op(i) != OpCode::SHL_INT) {
-                em_.shift(Shift::Shl, Reg::rax, 16);
-                em_.shift(op(i) == OpCode::SHR_INT ? Shift::Sar : Shift::Shr, Reg::rax, 16);
+                em_.shift(Shift::Shl, Reg::A, 16);
+                em_.shift(op(i) == OpCode::SHR_INT ? Shift::Sar : Shift::Shr, Reg::A, 16);
             }
-            load(Reg::r10, in.r6.rb);                         // the CPU takes the count modulo 64
+            load(Reg::B, in.r6.rb);                         // the CPU takes the count modulo 64
             em_.shift_by(op(i) == OpCode::SHL_INT ? Shift::Shl : op(i) == OpCode::SHR_INT ? Shift::Sar : Shift::Shr,
-                         Reg::rax, Reg::rax, Reg::r10);
-            box_int(); store(in.r6.rd, Reg::rax);
+                         Reg::A, Reg::A, Reg::B);
+            box_int(); store(in.r6.rd, Reg::A);
             return true;
         case OpCode::NEG_INT:
-            load(Reg::rax, in.r6.ra);
-            em_.neg(Reg::rax);
-            box_int(); store(in.r6.rd, Reg::rax);
+            load(Reg::A, in.r6.ra);
+            em_.neg(Reg::A);
+            box_int(); store(in.r6.rd, Reg::A);
             return true;
         case OpCode::NOT_BOOL:
-            load(Reg::rax, in.r6.ra);
-            em_.alu_imm(Alu::Xor, Reg::rax, 1);
-            store(in.r6.rd, Reg::rax);
+            load(Reg::A, in.r6.ra);
+            em_.alu_imm(Alu::Xor, Reg::A, 1);
+            store(in.r6.rd, Reg::A);
             return true;
 
         // -0.0 never enters a register, so a sum or difference cannot be -0.0 either.
-        case OpCode::ADD: return arithmetic(i, Sse::Add, false);
-        case OpCode::SUB: return arithmetic(i, Sse::Sub, false);
-        case OpCode::MUL: return arithmetic(i, Sse::Mul, true);
-        case OpCode::DIV: return arithmetic(i, Sse::Div, true);
+        case OpCode::ADD: return arithmetic(i, FpOp::Add, false);
+        case OpCode::SUB: return arithmetic(i, FpOp::Sub, false);
+        case OpCode::MUL: return arithmetic(i, FpOp::Mul, true);
+        case OpCode::DIV: return arithmetic(i, FpOp::Div, true);
         case OpCode::NEG:                 // 0.0 - x, which unlike a flipped sign is never -0.0
-            em_.xor_xmm(Xmm::x0);
-            em_.sse_mem(Sse::Sub, Xmm::x0, Reg::rdx, slot(in.r6.ra));
+            em_.fp_zero(Fp::F0);
+            em_.fp_mem(FpOp::Sub, Fp::F0, Reg::Window, slot(in.r6.ra));
             store_double(i, in.r6.rd);
             return true;
         case OpCode::I2D:
-            load(Reg::rax, in.r6.ra);
-            sign_extend(Reg::rax);
-            em_.xor_xmm(Xmm::x0);                             // no dependency on its old value
-            em_.cvtsi2sd(Xmm::x0, Reg::rax);
-            em_.movsd_store(Reg::rdx, slot(in.r6.rd), Xmm::x0);
+            load(Reg::A, in.r6.ra);
+            sign_extend(Reg::A);
+            em_.fp_zero(Fp::F0);                             // no dependency on its old value
+            em_.int_to_fp(Fp::F0, Reg::A);
+            em_.store_fp(Reg::Window, slot(in.r6.rd), Fp::F0);
             return true;
-        case OpCode::D2I:                 // a NaN, an overflow and a non-Double convert to MIN_64
-            em_.movsd_load(Xmm::x0, Reg::rdx, slot(in.r6.ra));
-            em_.cvttsd2si(Reg::rax, Xmm::x0);
-            em_.mov(Reg::r10, Reg::rax);
-            sign_extend(Reg::r10);
-            em_.alu(Alu::Cmp, Reg::rax, Reg::r10);
-            em_.jcc(Cond::NE, side_exit(i));                  // it does not fit 48 bits
-            box_int(); store(in.r6.rd, Reg::rax);
+        case OpCode::D2I:                 // what is too large converts to a number beyond 48 bits
+            em_.load_fp(Fp::F0, Reg::Window, slot(in.r6.ra));
+            em_.fp_to_int(Reg::A, Fp::F0, side_exit(i));
+            em_.mov(Reg::B, Reg::A);
+            sign_extend(Reg::B);
+            em_.alu(Alu::Cmp, Reg::A, Reg::B);
+            em_.jcc(Cond::NE, side_exit(i));                  // also a NaN and a non-Double
+            box_int(); store(in.r6.rd, Reg::A);
             return true;
 
         case OpCode::SET_EQ_NUM: return set_num(i, Cond::E);
@@ -944,42 +930,42 @@ private:
         case OpCode::GET_PROP:
             object(in.r6.ra, side_exit(i));
             require_kind(GcObject::KIND_OBJECT, side_exit(i));
-            em_.load(Reg::rax, Reg::rax, slot(in.prop_slot()));
-            store(in.r6.rd, Reg::rax);
+            em_.load(Reg::A, Reg::A, slot(in.prop_slot()));
+            store(in.r6.rd, Reg::A);
             return true;
         case OpCode::SET_PROP:
             object(in.r6.ra, side_exit(i));
             require_kind(GcObject::KIND_OBJECT, side_exit(i));
-            load(Reg::r10, in.r6.rd);
-            em_.store(Reg::rax, slot(in.prop_slot()), Reg::r10);
+            load(Reg::B, in.r6.rd);
+            em_.store(Reg::A, slot(in.prop_slot()), Reg::B);
             return true;
         case OpCode::GET_TYPE_ID: {
             const Label none = em_.new_label(), done = em_.new_label();
             object(in.r6.ra, none);
             require_kind(GcObject::KIND_OBJECT, none);
-            em_.load16(Reg::rax, Reg::rax, PAD);
-            em_.alu(Alu::Or, Reg::rax, Reg::r11);
+            em_.load16(Reg::A, Reg::A, PAD);
+            em_.alu(Alu::Or, Reg::A, Reg::Tag);
             em_.jmp(done);
             em_.bind(none);
-            em_.mov_imm64(Reg::rax, bits(Value::fromSigned48(-1)));
+            em_.mov_imm64(Reg::A, bits(Value::fromSigned48(-1)));
             em_.bind(done);
-            store(in.r6.rd, Reg::rax);
+            store(in.r6.rd, Reg::A);
             return true;
         }
         case OpCode::NEW_STRUCT: {        // Heap::alloc_slots, or the interpreter if it is full
             const uint32_t fields = field_count(i);
             const int32_t  total  = static_cast<int32_t>(sizeof(GcObject) + fields * sizeof(Value));
             reserve(i, total, 1);
-            em_.mov_imm64(Reg::r11, header(GcObject::KIND_OBJECT, fields * static_cast<uint32_t>(sizeof(Value)),
+            em_.mov_imm64(Reg::Tag, header(GcObject::KIND_OBJECT, fields * static_cast<uint32_t>(sizeof(Value)),
                                            static_cast<uint16_t>(in.c2.cnst)));
-            em_.store(Reg::rax, 0, Reg::r11);
-            em_.alu_imm(Alu::Add, Reg::rax, sizeof(GcObject));
+            em_.store(Reg::A, 0, Reg::Tag);
+            em_.alu_imm(Alu::Add, Reg::A, sizeof(GcObject));
             uint32_t f = 0;
-            for (; f + 2 <= fields; f += 2) em_.movups_store(Reg::rax, slot(f), Xmm::x4);
-            if (f < fields) em_.movsd_store(Reg::rax, slot(f), Xmm::x4);
-            em_.mov_imm64(Reg::r10, pointer_tag());
-            em_.alu(Alu::Or, Reg::rax, Reg::r10);
-            store(in.c2.rd, Reg::rax);
+            for (; f + 2 <= fields; f += 2) em_.store_fp2(Reg::A, slot(f), Fp::Undef);
+            if (f < fields) em_.store_fp(Reg::A, slot(f), Fp::Undef);
+            em_.mov_imm64(Reg::B, pointer_tag());
+            em_.alu(Alu::Or, Reg::A, Reg::B);
+            store(in.c2.rd, Reg::A);
             restore_int_tag();
             return true;
         }
@@ -990,48 +976,47 @@ private:
             constexpr int32_t slots = static_cast<int32_t>(VEC_INITIAL_CAP * sizeof(Value));
             static_assert(VEC_INITIAL_CAP % 2 == 0);
             reserve(i, BUFFER_HEADER + static_cast<int32_t>(sizeof(GcObject)) + slots, 2);
-            em_.mov_imm64(Reg::r11, header(GcObject::KIND_ARRAY, slots));
-            em_.store(Reg::rax, BUFFER_HEADER, Reg::r11);
+            em_.mov_imm64(Reg::Tag, header(GcObject::KIND_ARRAY, slots));
+            em_.store(Reg::A, BUFFER_HEADER, Reg::Tag);
             for (uint32_t s = 0; s < VEC_INITIAL_CAP; s += 2)
-                em_.movups_store(Reg::rax, BUFFER_HEADER + static_cast<int32_t>(sizeof(GcObject)) + slot(s), Xmm::x4);
+                em_.store_fp2(Reg::A, BUFFER_HEADER + static_cast<int32_t>(sizeof(GcObject)) + slot(s), Fp::Undef);
             buffer_header(GcObject::KIND_VEC, in.r6.rd);
             return true;
         }
-        case OpCode::BYTES_NEW_CAP: {     // a small one; r11 = the capacity
+        case OpCode::BYTES_NEW_CAP: {     // a small one; Tag = the capacity
             constexpr int32_t words = (BUFFER_HEADER + static_cast<int32_t>(sizeof(GcObject))) / 8;
-            load(Reg::r11, in.r6.ra);
-            em_.shift(Shift::Shl, Reg::r11, 16);
-            em_.shift(Shift::Shr, Reg::r11, 16);
-            em_.alu_imm(Alu::Cmp, Reg::r11, MAX_INLINE_BYTES);
+            load(Reg::Tag, in.r6.ra);
+            em_.low48(Reg::Tag);
+            em_.alu_imm(Alu::Cmp, Reg::Tag, MAX_INLINE_BYTES);
             em_.jcc(Cond::A, side_exit(i));                   // a negative one is huge here
-            em_.alu_imm(Alu::Add, Reg::r11, 1);               // the trailing NUL
-            em_.lea(Reg::r10, Reg::r11, 7);
-            em_.shift(Shift::Shr, Reg::r10, 3);
-            em_.shift(Shift::Shl, Reg::r10, 3);
-            em_.load(Reg::rax, Reg::rcx, JIT_STATE(heap_cursor));
-            em_.load(Reg::rax, Reg::rax, 0);
-            em_.alu(Alu::Add, Reg::r10, Reg::rax);
-            em_.alu_imm(Alu::Add, Reg::r10, words * 8);       // r10 = the end of both objects
-            em_.alu_mem(Alu::Cmp, Reg::r10, Reg::rcx, JIT_STATE(heap_limit));
+            em_.alu_imm(Alu::Add, Reg::Tag, 1);               // the trailing NUL
+            em_.lea(Reg::B, Reg::Tag, 7);
+            em_.shift(Shift::Shr, Reg::B, 3);
+            em_.shift(Shift::Shl, Reg::B, 3);
+            em_.load(Reg::A, Reg::State, JIT_STATE(heap_cursor));
+            em_.load(Reg::A, Reg::A, 0);
+            em_.alu(Alu::Add, Reg::B, Reg::A);
+            em_.alu_imm(Alu::Add, Reg::B, words * 8);       // B = the end of both objects
+            em_.alu_mem(Alu::Cmp, Reg::B, Reg::State, JIT_STATE(heap_limit));
             em_.jcc(Cond::A, side_exit(i));
-            em_.store(Reg::rax, BUFFER_HEADER, Reg::r11);     // the size; the other fields join it
-            em_.mov_imm64(Reg::r11, header(GcObject::KIND_STRING, 0));
-            em_.alu_mem(Alu::Or, Reg::r11, Reg::rax, BUFFER_HEADER);
-            em_.store(Reg::rax, BUFFER_HEADER, Reg::r11);
-            em_.load(Reg::r11, Reg::rcx, JIT_STATE(heap_cursor));
-            em_.store(Reg::r11, 0, Reg::r10);
-            em_.load(Reg::r11, Reg::rcx, JIT_STATE(objects_alloced));
-            em_.add_mem_imm(Reg::r11, 0, 2);
-            em_.load(Reg::r11, Reg::rcx, JIT_STATE(bytes_alloced));
-            em_.alu(Alu::Sub, Reg::r10, Reg::rax);
-            em_.add_mem(Reg::r11, 0, Reg::r10);
-            em_.shift(Shift::Shr, Reg::r10, 3);               // clear the bytes, last word first
-            em_.mov_imm64(Reg::r11, 0);
+            em_.store(Reg::A, BUFFER_HEADER, Reg::Tag);     // the size; the other fields join it
+            em_.mov_imm64(Reg::Tag, header(GcObject::KIND_STRING, 0));
+            em_.alu_mem(Alu::Or, Reg::Tag, Reg::A, BUFFER_HEADER);
+            em_.store(Reg::A, BUFFER_HEADER, Reg::Tag);
+            em_.load(Reg::Tag, Reg::State, JIT_STATE(heap_cursor));
+            em_.store(Reg::Tag, 0, Reg::B);
+            em_.load(Reg::Tag, Reg::State, JIT_STATE(objects_alloced));
+            em_.add_mem_imm(Reg::Tag, 0, 2);
+            em_.load(Reg::Tag, Reg::State, JIT_STATE(bytes_alloced));
+            em_.alu(Alu::Sub, Reg::B, Reg::A);
+            em_.add_mem(Reg::Tag, 0, Reg::B);
+            em_.shift(Shift::Shr, Reg::B, 3);               // clear the bytes, last word first
+            em_.mov_imm64(Reg::Tag, 0);
             const Label clear = em_.new_label();
             em_.bind(clear);
-            em_.alu_imm(Alu::Sub, Reg::r10, 1);
-            em_.store_index8(Reg::rax, Reg::r10, Reg::r11);
-            em_.alu_imm(Alu::Cmp, Reg::r10, words);
+            em_.alu_imm(Alu::Sub, Reg::B, 1);
+            em_.store_index8(Reg::A, Reg::B, Reg::Tag);
+            em_.alu_imm(Alu::Cmp, Reg::B, words);
             em_.jcc(Cond::A, clear);
             buffer_header(GcObject::KIND_BYTES, in.r6.rd);
             return true;
@@ -1042,14 +1027,14 @@ private:
         case OpCode::ARRAY_GET: {
             const Label bytes = em_.new_label(), done = em_.new_label();
             element(i, in.r6.ra, in.r6.rb, bytes);
-            em_.load_index8(Reg::rax, Reg::rax, Reg::r10);
-            store(in.r6.rd, Reg::rax);
+            em_.load_index8(Reg::A, Reg::A, Reg::B);
+            store(in.r6.rd, Reg::A);
             restore_int_tag();
             em_.bind(done);
             out_of_line_.push_back([this, i, in, bytes, done] {
                 em_.bind(bytes);
                 byte_element(i);
-                em_.load8(Reg::rax, Reg::rax, 0);
+                em_.load8(Reg::A, Reg::A, 0);
                 store_byte_value(in.r6.rd);
                 em_.jmp(done);
             });
@@ -1058,15 +1043,15 @@ private:
         case OpCode::ARRAY_SET: {
             const Label bytes = em_.new_label(), done = em_.new_label();
             element(i, in.r6.ra, in.r6.rb, bytes);
-            load(Reg::r11, in.r6.rd);
-            em_.store_index8(Reg::rax, Reg::r10, Reg::r11);
+            load(Reg::Tag, in.r6.rd);
+            em_.store_index8(Reg::A, Reg::B, Reg::Tag);
             em_.bind(done);
             restore_int_tag();
             out_of_line_.push_back([this, i, in, bytes, done] {
                 em_.bind(bytes);
                 byte_element(i);
-                load(Reg::r11, in.r6.rd);
-                em_.store8(Reg::rax, 0, Reg::r11);
+                load(Reg::Tag, in.r6.rd);
+                em_.store8(Reg::A, 0, Reg::Tag);
                 em_.jmp(done);
             });
             return true;
@@ -1074,32 +1059,32 @@ private:
         case OpCode::LEN: {
             const Label vec = em_.new_label(), other = em_.new_label(), done = em_.new_label();
             object(in.r6.ra, side_exit(i));
-            em_.cmp_byte_mem(Reg::rax, KIND, GcObject::KIND_ARRAY);
+            em_.cmp_byte_mem(Reg::A, KIND, GcObject::KIND_ARRAY);
             em_.jcc(Cond::NE, vec);
-            em_.load32(Reg::rax, Reg::rax, SIZE);
-            em_.shift(Shift::Shr, Reg::rax, 3);
-            em_.alu(Alu::Or, Reg::rax, Reg::r11);
+            em_.load32(Reg::A, Reg::A, SIZE);
+            em_.shift(Shift::Shr, Reg::A, 3);
+            em_.alu(Alu::Or, Reg::A, Reg::Tag);
             em_.jmp(done);
             em_.bind(vec);
             require_kind(GcObject::KIND_VEC, other);
-            em_.load(Reg::rax, Reg::rax, slot(VEC_SLOT_COUNT));
+            em_.load(Reg::A, Reg::A, slot(VEC_SLOT_COUNT));
             em_.bind(done);
-            store(in.r6.rd, Reg::rax);
+            store(in.r6.rd, Reg::A);
             out_of_line_.push_back([this, i, other, done] {
                 static_assert(BYTES_SLOT_COUNT == MAP_SLOT_COUNT);
                 const Label counted = em_.new_label();
                 em_.bind(other);
-                em_.cmp_byte_mem(Reg::rax, KIND, GcObject::KIND_BYTES);
+                em_.cmp_byte_mem(Reg::A, KIND, GcObject::KIND_BYTES);
                 em_.jcc(Cond::E, counted);
-                em_.cmp_byte_mem(Reg::rax, KIND, GcObject::KIND_MAP);
+                em_.cmp_byte_mem(Reg::A, KIND, GcObject::KIND_MAP);
                 em_.jcc(Cond::E, counted);
                 require_kind(GcObject::KIND_STRING, side_exit(i));
-                em_.load32(Reg::rax, Reg::rax, SIZE);
-                em_.alu_imm(Alu::Sub, Reg::rax, 1);           // the trailing NUL
-                em_.alu(Alu::Or, Reg::rax, Reg::r11);
+                em_.load32(Reg::A, Reg::A, SIZE);
+                em_.alu_imm(Alu::Sub, Reg::A, 1);           // the trailing NUL
+                em_.alu(Alu::Or, Reg::A, Reg::Tag);
                 em_.jmp(done);
                 em_.bind(counted);
-                em_.load(Reg::rax, Reg::rax, slot(BYTES_SLOT_COUNT));
+                em_.load(Reg::A, Reg::A, slot(BYTES_SLOT_COUNT));
                 em_.jmp(done);
             });
             return true;
@@ -1108,24 +1093,24 @@ private:
         case OpCode::VEC_PUSH: {          // while there is room; growing is the interpreter's
             const Label bytes = em_.new_label(), done = em_.new_label();
             vector(i, in.r6.rd, bytes);
-            em_.cmp32_mem(Reg::r10, Reg::r11, SIZE);
+            em_.cmp32_mem(Reg::B, Reg::Tag, SIZE);
             em_.jcc(Cond::AE, side_exit(i));
-            em_.alu(Alu::Add, Reg::r11, Reg::r10);
-            load(Reg::r10, in.r6.ra);
-            em_.store(Reg::r11, 0, Reg::r10);
-            em_.add_mem_imm(Reg::rax, slot(VEC_SLOT_COUNT), 1);
+            em_.alu(Alu::Add, Reg::Tag, Reg::B);
+            load(Reg::B, in.r6.ra);
+            em_.store(Reg::Tag, 0, Reg::B);
+            em_.add_mem_imm(Reg::A, slot(VEC_SLOT_COUNT), 1);
             em_.bind(done);
             restore_int_tag();
             out_of_line_.push_back([this, i, in, bytes, done] {
                 em_.bind(bytes);
                 byte_buffer(i);
-                em_.alu_imm(Alu::Add, Reg::r10, 1);
-                em_.cmp32_mem(Reg::r10, Reg::r11, SIZE);      // the last byte is a trailing NUL
+                em_.alu_imm(Alu::Add, Reg::B, 1);
+                em_.cmp32_mem(Reg::B, Reg::Tag, SIZE);      // the last byte is a trailing NUL
                 em_.jcc(Cond::AE, side_exit(i));
-                em_.alu(Alu::Add, Reg::r11, Reg::r10);
-                load(Reg::r10, in.r6.ra);
-                em_.store8(Reg::r11, -1, Reg::r10);
-                em_.add_mem_imm(Reg::rax, slot(BYTES_SLOT_COUNT), 1);
+                em_.alu(Alu::Add, Reg::Tag, Reg::B);
+                load(Reg::B, in.r6.ra);
+                em_.store8(Reg::Tag, -1, Reg::B);
+                em_.add_mem_imm(Reg::A, slot(BYTES_SLOT_COUNT), 1);
                 em_.jmp(done);
             });
             return true;
@@ -1133,27 +1118,27 @@ private:
         case OpCode::VEC_POP: {           // the vacated slot must not keep its value alive
             const Label bytes = em_.new_label(), empty = em_.new_label(), done = em_.new_label();
             vector(i, in.r6.ra, bytes);
-            em_.jcc(Cond::E, empty);
-            em_.alu(Alu::Add, Reg::r11, Reg::r10);
-            em_.add_mem_imm(Reg::rax, slot(VEC_SLOT_COUNT), -1);
-            em_.load(Reg::rax, Reg::r11, -8);
-            em_.mov_imm64(Reg::r10, bits(Value::fromNil()));
-            em_.store(Reg::r11, -8, Reg::r10);
-            store(in.r6.rd, Reg::rax);
+            em_.jump_if_zero(Reg::B, empty);
+            em_.alu(Alu::Add, Reg::Tag, Reg::B);
+            em_.add_mem_imm(Reg::A, slot(VEC_SLOT_COUNT), -1);
+            em_.load(Reg::A, Reg::Tag, -8);
+            em_.mov_imm64(Reg::B, bits(Value::fromNil()));
+            em_.store(Reg::Tag, -8, Reg::B);
+            store(in.r6.rd, Reg::A);
             restore_int_tag();
             em_.bind(done);
             out_of_line_.push_back([this, i, in, bytes, empty, done] {
                 em_.bind(bytes);
                 byte_buffer(i);
-                em_.jcc(Cond::E, empty);
-                em_.alu(Alu::Add, Reg::r11, Reg::r10);
-                em_.add_mem_imm(Reg::rax, slot(BYTES_SLOT_COUNT), -1);
-                em_.load8(Reg::rax, Reg::r11, -1);
+                em_.jump_if_zero(Reg::B, empty);
+                em_.alu(Alu::Add, Reg::Tag, Reg::B);
+                em_.add_mem_imm(Reg::A, slot(BYTES_SLOT_COUNT), -1);
+                em_.load8(Reg::A, Reg::Tag, -1);
                 store_byte_value(in.r6.rd);
                 em_.jmp(done);
                 em_.bind(empty);
-                em_.mov_imm64(Reg::rax, bits(Value::fromNil()));
-                store(in.r6.rd, Reg::rax);
+                em_.mov_imm64(Reg::A, bits(Value::fromNil()));
+                store(in.r6.rd, Reg::A);
                 restore_int_tag();
                 em_.jmp(done);
             });
@@ -1170,25 +1155,24 @@ private:
         case OpCode::MAP_KEY_AT: case OpCode::MAP_VAL_AT:
             object(in.r6.ra, side_exit(i));
             require_kind(GcObject::KIND_MAP, side_exit(i));
-            em_.load(Reg::rax, Reg::rax, slot(MAP_SLOT_BACKING));
-            em_.shift(Shift::Shl, Reg::rax, 16);
-            em_.shift(Shift::Shr, Reg::rax, 16);
-            load(Reg::r10, in.r6.rb);
-            sign_extend(Reg::r10);
-            em_.load32(Reg::r11, Reg::rax, SIZE);
-            em_.shift(Shift::Shr, Reg::r11, PAIR_SHIFT);      // bytes -> pairs
-            em_.alu(Alu::Cmp, Reg::r10, Reg::r11);            // unsigned: a negative index fails too
+            em_.load(Reg::A, Reg::A, slot(MAP_SLOT_BACKING));
+            em_.low48(Reg::A);
+            load(Reg::B, in.r6.rb);
+            sign_extend(Reg::B);
+            em_.load32(Reg::Tag, Reg::A, SIZE);
+            em_.shift(Shift::Shr, Reg::Tag, PAIR_SHIFT);      // bytes -> pairs
+            em_.alu(Alu::Cmp, Reg::B, Reg::Tag);            // unsigned: a negative index fails too
             em_.jcc(Cond::AE, side_exit(i));
-            em_.shift(Shift::Shl, Reg::r10, PAIR_SHIFT);
-            em_.alu(Alu::Add, Reg::rax, Reg::r10);
-            em_.load(Reg::rax, Reg::rax, op(i) == OpCode::MAP_KEY_AT ? 0 : slot(1));
-            store(in.r6.rd, Reg::rax);
+            em_.shift(Shift::Shl, Reg::B, PAIR_SHIFT);
+            em_.alu(Alu::Add, Reg::A, Reg::B);
+            em_.load(Reg::A, Reg::A, op(i) == OpCode::MAP_KEY_AT ? 0 : slot(1));
+            store(in.r6.rd, Reg::A);
             restore_int_tag();
             return true;
 
         case OpCode::LOAD_FN:
-            em_.mov_imm64(Reg::rax, bits(Value::fromFunc(static_cast<uint16_t>(in.c2.cnst))));
-            store(in.c2.rd, Reg::rax);
+            em_.mov_imm64(Reg::A, bits(Value::fromFunc(static_cast<uint16_t>(in.c2.cnst))));
+            store(in.c2.rd, Reg::A);
             return true;
         case OpCode::LOAD_STR:            // the collector updates these pools: read them now
             return load_pooled(in, vm_.string_pool);
@@ -1197,21 +1181,21 @@ private:
 
         case OpCode::CALL_NATIVE: {
             const int32_t id = expected_native(i);
-            load(Reg::rax, in.r6.ra);
-            em_.mov_imm64(Reg::r10, bits(Value::fromSigned48(id)));
-            em_.alu(Alu::Cmp, Reg::rax, Reg::r10);
+            load(Reg::A, in.r6.ra);
+            em_.mov_imm64(Reg::B, bits(Value::fromSigned48(id)));
+            em_.alu(Alu::Cmp, Reg::A, Reg::B);
             em_.jcc(Cond::NE, side_exit(i));
             if (id == NATIVE_SQRT) {
-                em_.sse_mem(Sse::Sqrt, Xmm::x0, Reg::rdx, slot(in.r6.rb));
+                em_.fp_mem(FpOp::Sqrt, Fp::F0, Reg::Window, slot(in.r6.rb));
                 store_double(i, in.r6.rd);
             } else {
-                em_.movsd_load(Xmm::x0, Reg::rdx, slot(in.r6.rb));
-                em_.ucomisd(Xmm::x0, Xmm::x0);
+                em_.load_fp(Fp::F0, Reg::Window, slot(in.r6.rb));
+                em_.fcmp(Fp::F0, Fp::F0);
                 em_.jcc(Cond::P, side_exit(i));
-                load(Reg::rax, in.r6.rb);
-                em_.shift(Shift::Shl, Reg::rax, 1);
-                em_.shift(Shift::Shr, Reg::rax, 1);
-                store(in.r6.rd, Reg::rax);
+                load(Reg::A, in.r6.rb);
+                em_.shift(Shift::Shl, Reg::A, 1);
+                em_.shift(Shift::Shr, Reg::A, 1);
+                store(in.r6.rd, Reg::A);
             }
             return true;
         }
@@ -1229,132 +1213,111 @@ private:
 
     // Execute instruction i through its C++ helper; if that declines, through the interpreter.
     void call_map(size_t i) {
-        em_.mov_imm64(Reg::rax, reinterpret_cast<uint64_t>(map_call_for(op(i))));
-        em_.mov_imm64(Reg::r10, original[i]);
+        em_.mov_imm64(Reg::A, reinterpret_cast<uint64_t>(map_call_for(op(i))));
+        em_.mov_imm64(Reg::B, original[i]);
         em_.call(call_thunk_);
-        em_.shift(Shift::Shl, Reg::rax, 56);                  // a bool is the low byte
-        em_.jcc(Cond::E, side_exit(i));
+        em_.shift(Shift::Shl, Reg::A, 56);                    // a bool is the low byte
+        em_.jump_if_zero(Reg::A, side_exit(i));
     }
 
-    // Call the MapCall in rax with the instruction word in r10. The only generated code that moves
-    // rsp, hence the only one with unwind data. JitCode::run called with an aligned stack and
-    // a template called this, so rsp is a multiple of 16 here, as the callee needs it.
+    // Call the MapCall in A with the window and the instruction word in B; A = its result. Every
+    // call to C++ goes through here: the cursors are in registers the callee may clobber.
     void emit_call_thunk() {
-        constexpr uint8_t FRAME = 64, SAVED = 32;             // the callee's 32 bytes, then ours
         em_.bind(call_thunk_);
-        em_.sub_rsp(FRAME);
-        em_.store_rsp(SAVED,      Reg::rcx);
-        em_.store_rsp(SAVED + 8,  Reg::rdx);
-        em_.store_rsp(SAVED + 16, Reg::r8);
-        em_.store_rsp(SAVED + 24, Reg::r9);
-        em_.mov(Reg::rcx, Reg::rdx);
-        em_.mov(Reg::rdx, Reg::r10);
-        em_.call_reg(Reg::rax);
-        em_.load_rsp(Reg::rcx, SAVED);
-        em_.load_rsp(Reg::rdx, SAVED + 8);
-        em_.load_rsp(Reg::r8,  SAVED + 16);
-        em_.load_rsp(Reg::r9,  SAVED + 24);
+        em_.begin_helper_call();
         load_constants();
-        em_.add_rsp(FRAME);
-        em_.ret();
+        em_.end_helper_call();
         em_.bind(call_thunk_end_);
-        // UNWIND_INFO: version 1; a prologue of 4 bytes; one code; no frame register. The code: at
-        // offset 4, UWOP_ALLOC_SMALL (2) of FRAME bytes, then the padding to an even count.
-        em_.align4();
-        em_.bind(unwind_info_);
-        em_.data({ 1, 4, 1, 0,  4, static_cast<uint8_t>(((FRAME - 8) / 8) << 4 | 2),  0, 0 });
+        em_.unwind_info(unwind_info_);
     }
 
-    // Look the Int key of instruction i up. Falls through when it is there: r8 = its pair, and the
-    // cursors r8 and r9 wait in xmm0 and xmm1 (restore_cursors). Goes to `other`, with nothing
+    // Look the Int key of instruction i up. Falls through when it is there: Frames = its pair, and the
+    // cursors Frames and Depth wait in F0 and F1 (restore_cursors). Goes to `other`, with nothing
     // changed but scratch, for any other key, and to `missing`, cursors saved, for an absent one.
     void find_int_key(size_t i, Label other, Label missing) {
         const Instruction in   = at(i);
         const Label       loop = em_.new_label(), hit = em_.new_label();
-        load(Reg::r10, in.r6.rb);
-        em_.alu(Alu::Xor, Reg::r10, Reg::r11);
-        em_.shift(Shift::Shr, Reg::r10, 48);
-        em_.jcc(Cond::NE, other);
+        load(Reg::B, in.r6.rb);
+        em_.alu(Alu::Xor, Reg::B, Reg::Tag);
+        em_.shift(Shift::Shr, Reg::B, 48);
+        em_.jump_if_not_zero(Reg::B, other);
         object(in.r6.ra, side_exit(i));
         require_kind(GcObject::KIND_MAP, side_exit(i));
-        em_.movq(Xmm::x0, Reg::r8);
-        em_.movq(Xmm::x1, Reg::r9);
-        em_.load(Reg::r8, Reg::rax, slot(MAP_SLOT_BACKING));
-        em_.shift(Shift::Shl, Reg::r8, 16);
-        em_.shift(Shift::Shr, Reg::r8, 16);
-        em_.load32(Reg::r9, Reg::r8, SIZE);
-        em_.alu_imm(Alu::Sub, Reg::r9, 1 << PAIR_SHIFT);      // the index mask, as a byte offset
+        em_.move_bits(Fp::F0, Reg::Frames);
+        em_.move_bits(Fp::F1, Reg::Depth);
+        em_.load(Reg::Frames, Reg::A, slot(MAP_SLOT_BACKING));
+        em_.low48(Reg::Frames);
+        em_.load32(Reg::Depth, Reg::Frames, SIZE);
+        em_.alu_imm(Alu::Sub, Reg::Depth, 1 << PAIR_SHIFT);      // the index mask, as a byte offset
         // Value::hash(), of which the mask keeps fewer than the 32 bits it returns
-        load(Reg::r10, in.r6.rb);
-        em_.mov(Reg::r11, Reg::r10);
+        load(Reg::B, in.r6.rb);
+        em_.mov(Reg::Tag, Reg::B);
         mix(30, Value::HASH_MUL_1);
         mix(27, Value::HASH_MUL_2);
         mix(31, 0);
-        em_.shift(Shift::Shl, Reg::r10, PAIR_SHIFT);
-        em_.alu(Alu::And, Reg::r10, Reg::r9);
+        em_.shift(Shift::Shl, Reg::B, PAIR_SHIFT);
+        em_.alu(Alu::And, Reg::B, Reg::Depth);
         // map_probe(): a tombstone equals neither, so the walk passes it. The load factor
         // guarantees an empty slot.
         em_.bind(loop);
-        em_.load_index1(Reg::rax, Reg::r8, Reg::r10);
-        em_.alu(Alu::Cmp, Reg::rax, Reg::r11);
+        em_.load_index1(Reg::A, Reg::Frames, Reg::B);
+        em_.alu(Alu::Cmp, Reg::A, Reg::Tag);
         em_.jcc(Cond::E, hit);
-        em_.alu_mem(Alu::Cmp, Reg::rax, Reg::rcx, JIT_STATE(undefined));
+        em_.alu_mem(Alu::Cmp, Reg::A, Reg::State, JIT_STATE(undefined));
         em_.jcc(Cond::E, missing);
-        em_.alu_imm(Alu::Add, Reg::r10, 1 << PAIR_SHIFT);
-        em_.alu(Alu::And, Reg::r10, Reg::r9);
+        em_.alu_imm(Alu::Add, Reg::B, 1 << PAIR_SHIFT);
+        em_.alu(Alu::And, Reg::B, Reg::Depth);
         em_.jmp(loop);
         em_.bind(hit);
-        em_.alu(Alu::Add, Reg::r8, Reg::r10);
+        em_.alu(Alu::Add, Reg::Frames, Reg::B);
     }
-    void mix(uint8_t n, uint64_t mul) {  // r10 = (r10 ^ (r10 >> n)) * mul, or without the product
-        em_.mov(Reg::rax, Reg::r10);
-        em_.shift(Shift::Shr, Reg::rax, n);
-        em_.alu(Alu::Xor, Reg::r10, Reg::rax);
+    void mix(uint8_t n, uint64_t mul) {  // B = (B ^ (B >> n)) * mul, or without the product
+        em_.mov(Reg::A, Reg::B);
+        em_.shift(Shift::Shr, Reg::A, n);
+        em_.alu(Alu::Xor, Reg::B, Reg::A);
         if (!mul) return;
-        em_.mov_imm64(Reg::rax, mul);
-        em_.imul(Reg::r10, Reg::rax);
+        em_.mov_imm64(Reg::A, mul);
+        em_.mul(Reg::B, Reg::A);
     }
     void restore_cursors() {
-        em_.movq(Reg::r8, Xmm::x0);
-        em_.movq(Reg::r9, Xmm::x1);
+        em_.move_bits(Reg::Frames, Fp::F0);
+        em_.move_bits(Reg::Depth, Fp::F1);
     }
 
-    void map_header(Instruction in) {    // rax = the map's header, whose kind was checked before
-        load(Reg::rax, in.r6.ra);
-        em_.shift(Shift::Shl, Reg::rax, 16);
-        em_.shift(Shift::Shr, Reg::rax, 16);
+    void map_header(Instruction in) {    // A = the map's header, whose kind was checked before
+        load(Reg::A, in.r6.ra);
+        em_.low48(Reg::A);
     }
 
-    // find_int_key() ended at an empty slot, r8 + r10. Put the new pair there and go to `done`, as
+    // find_int_key() ended at an empty slot, Frames + B. Put the new pair there and go to `done`, as
     // map_try_set does. Falls through, nothing changed, if the map holds tombstones -- one of
     // them may be the place to reuse -- or must grow.
     void insert_int_key(Instruction in, Label done) {
         const Label decline = em_.new_label();
         map_header(in);
-        em_.load(Reg::r11, Reg::rax, slot(MAP_SLOT_USED));
-        em_.alu_mem(Alu::Cmp, Reg::r11, Reg::rax, slot(MAP_SLOT_COUNT));
+        em_.load(Reg::Tag, Reg::A, slot(MAP_SLOT_USED));
+        em_.alu_mem(Alu::Cmp, Reg::Tag, Reg::A, slot(MAP_SLOT_COUNT));
         em_.jcc(Cond::NE, decline);
         // The load factor: used + 1 > cap * 7 / 10 is, in whole numbers, (used + 1) * 10 > cap * 7.
-        em_.shift(Shift::Shl, Reg::r11, 16);
-        em_.shift(Shift::Shr, Reg::r11, 16);
-        em_.alu_imm(Alu::Add, Reg::r11, 1);
-        em_.mov_eax_imm32(10);
-        em_.imul(Reg::r11, Reg::rax);
-        em_.alu_imm(Alu::Add, Reg::r9, 1 << PAIR_SHIFT);      // the mask is the size less one pair
-        em_.shift(Shift::Shr, Reg::r9, PAIR_SHIFT);
-        em_.mov_eax_imm32(7);
-        em_.imul(Reg::r9, Reg::rax);
-        em_.alu(Alu::Cmp, Reg::r11, Reg::r9);
+        em_.low48(Reg::Tag);
+        em_.alu_imm(Alu::Add, Reg::Tag, 1);
+        em_.mov_a_imm32(10);
+        em_.mul(Reg::Tag, Reg::A);
+        em_.alu_imm(Alu::Add, Reg::Depth, 1 << PAIR_SHIFT);      // the mask is the size less one pair
+        em_.shift(Shift::Shr, Reg::Depth, PAIR_SHIFT);
+        em_.mov_a_imm32(7);
+        em_.mul(Reg::Depth, Reg::A);
+        em_.alu(Alu::Cmp, Reg::Tag, Reg::Depth);
         em_.jcc(Cond::A, decline);
-        em_.alu(Alu::Add, Reg::r8, Reg::r10);
-        load(Reg::rax, in.r6.rb);
-        em_.store(Reg::r8, 0, Reg::rax);
-        load(Reg::rax, in.r6.rd);
-        em_.store(Reg::r8, slot(1), Reg::rax);
+        em_.alu(Alu::Add, Reg::Frames, Reg::B);
+        load(Reg::A, in.r6.rb);
+        em_.store(Reg::Frames, 0, Reg::A);
+        load(Reg::A, in.r6.rd);
+        em_.store(Reg::Frames, slot(1), Reg::A);
         restore_cursors();
         map_header(in);
-        em_.add_mem_imm(Reg::rax, slot(MAP_SLOT_COUNT), 1);
-        em_.add_mem_imm(Reg::rax, slot(MAP_SLOT_USED), 1);
+        em_.add_mem_imm(Reg::A, slot(MAP_SLOT_COUNT), 1);
+        em_.add_mem_imm(Reg::A, slot(MAP_SLOT_USED), 1);
         restore_int_tag();
         em_.jmp(done);
         em_.bind(decline);
@@ -1368,30 +1331,30 @@ private:
         find_int_key(i, other, missing);
         switch (o) {
         case OpCode::MAP_SET:
-            load(Reg::rax, in.r6.rd);
-            em_.store(Reg::r8, slot(1), Reg::rax);
+            load(Reg::A, in.r6.rd);
+            em_.store(Reg::Frames, slot(1), Reg::A);
             restore_cursors();
             break;
         case OpCode::MAP_DELETE:         // as map_delete: the tombstone keeps the chain
-            em_.mov_imm64(Reg::rax, bits(Value::tombstone()));
-            em_.store(Reg::r8, 0, Reg::rax);
-            em_.mov_imm64(Reg::rax, bits(Value::fromNil()));
-            em_.store(Reg::r8, slot(1), Reg::rax);
+            em_.mov_imm64(Reg::A, bits(Value::tombstone()));
+            em_.store(Reg::Frames, 0, Reg::A);
+            em_.mov_imm64(Reg::A, bits(Value::fromNil()));
+            em_.store(Reg::Frames, slot(1), Reg::A);
             restore_cursors();
             map_header(in);
-            em_.add_mem_imm(Reg::rax, slot(MAP_SLOT_COUNT), -1);
-            em_.mov_imm64(Reg::rax, bits(Value::fromBool(true)));
-            store(in.r6.rd, Reg::rax);
+            em_.add_mem_imm(Reg::A, slot(MAP_SLOT_COUNT), -1);
+            em_.mov_imm64(Reg::A, bits(Value::fromBool(true)));
+            store(in.r6.rd, Reg::A);
             break;
         case OpCode::MAP_HAS:
             restore_cursors();
-            em_.mov_imm64(Reg::rax, bits(Value::fromBool(true)));
-            store(in.r6.rd, Reg::rax);
+            em_.mov_imm64(Reg::A, bits(Value::fromBool(true)));
+            store(in.r6.rd, Reg::A);
             break;
         default:
-            em_.load(Reg::rax, Reg::r8, slot(1));
+            em_.load(Reg::A, Reg::Frames, slot(1));
             restore_cursors();
-            store(in.r6.rd, Reg::rax);
+            store(in.r6.rd, Reg::A);
             break;
         }
         restore_int_tag();
@@ -1407,8 +1370,8 @@ private:
             case OpCode::MAP_SET:                             // into the helper
                 break;
             default:
-                em_.mov_imm64(Reg::rax, bits(o == OpCode::MAP_GET ? Value::fromNil() : Value::fromBool(false)));
-                store(in.r6.rd, Reg::rax);
+                em_.mov_imm64(Reg::A, bits(o == OpCode::MAP_GET ? Value::fromNil() : Value::fromBool(false)));
+                store(in.r6.rd, Reg::A);
                 restore_int_tag();
                 em_.jmp(done);
                 break;
@@ -1422,56 +1385,56 @@ private:
     // ---- calls ----
     // Leave for the interpreter, which grows them, if the callee's frame may not fit the stacks.
     void check_stacks(size_t i) {
-        em_.lea(Reg::r10, Reg::rdx, slot(frame_of[i]));
-        em_.alu_mem(Alu::Cmp, Reg::r10, Reg::rcx, JIT_STATE(window_limit));
+        em_.lea(Reg::B, Reg::Window, slot(frame_of[i]));
+        em_.alu_mem(Alu::Cmp, Reg::B, Reg::State, JIT_STATE(window_limit));
         em_.jcc(Cond::AE, side_exit(i));
-        em_.alu_mem(Alu::Cmp, Reg::r8, Reg::rcx, JIT_STATE(rsp_limit));
+        em_.alu_mem(Alu::Cmp, Reg::Frames, Reg::State, JIT_STATE(rsp_limit));
         em_.jcc(Cond::AE, side_exit(i));
     }
-    // Save the caller's state and slide the window past its frame. Keeps r11.
+    // Save the caller's state and slide the window past its frame. Keeps Tag.
     void push_frame(size_t i) {
-        em_.mov_imm64(Reg::rax, reinterpret_cast<uint64_t>(code_base_ + 4 * (i + 1)));
-        em_.store(Reg::r8, static_cast<int32_t>(offsetof(ReturnFrame, old_ip)), Reg::rax);
-        em_.store(Reg::r8, static_cast<int32_t>(offsetof(ReturnFrame, old_window)), Reg::rdx);
-        em_.lea(Reg::rdx, Reg::rdx, slot(frame_of[i]));
-        em_.load(Reg::rax, Reg::rcx, JIT_STATE(frame_size_base));
-        em_.store_byte_index(Reg::rax, Reg::r9, frame_of[i]);
-        em_.load(Reg::r10, Reg::rcx, JIT_STATE(current_closure));
-        em_.load(Reg::rax, Reg::r10, 0);
-        em_.load(Reg::r10, Reg::rcx, JIT_STATE(closure_base));
-        em_.store_index8(Reg::r10, Reg::r9, Reg::rax);
-        em_.alu_imm(Alu::Add, Reg::r8, sizeof(ReturnFrame));
-        em_.alu_imm(Alu::Add, Reg::r9, 1);
+        em_.mov_imm64(Reg::A, reinterpret_cast<uint64_t>(code_base_ + 4 * (i + 1)));
+        em_.store(Reg::Frames, static_cast<int32_t>(offsetof(ReturnFrame, old_ip)), Reg::A);
+        em_.store(Reg::Frames, static_cast<int32_t>(offsetof(ReturnFrame, old_window)), Reg::Window);
+        em_.lea(Reg::Window, Reg::Window, slot(frame_of[i]));
+        em_.load(Reg::A, Reg::State, JIT_STATE(frame_size_base));
+        em_.store_byte_index(Reg::A, Reg::Depth, frame_of[i]);
+        em_.load(Reg::B, Reg::State, JIT_STATE(current_closure));
+        em_.load(Reg::A, Reg::B, 0);
+        em_.load(Reg::B, Reg::State, JIT_STATE(closure_base));
+        em_.store_index8(Reg::B, Reg::Depth, Reg::A);
+        em_.alu_imm(Alu::Add, Reg::Frames, sizeof(ReturnFrame));
+        em_.alu_imm(Alu::Add, Reg::Depth, 1);
     }
-    void function_address() {             // r11 = the native address of function number rax
-        em_.mov_imm64(Reg::r10, reinterpret_cast<uint64_t>(fn_native_.data()));
-        em_.load_index8(Reg::r11, Reg::r10, Reg::rax);
+    void function_address() {             // Tag = the native address of function number A
+        em_.mov_imm64(Reg::B, reinterpret_cast<uint64_t>(fn_native_.data()));
+        em_.load_index8(Reg::Tag, Reg::B, Reg::A);
     }
     void jump_to_function() {
-        em_.mov(Reg::rax, Reg::r11);
+        em_.mov(Reg::A, Reg::Tag);
         restore_int_tag();
-        em_.jmp_reg(Reg::rax);
+        em_.jmp_reg(Reg::A);
     }
 
     bool load_pooled(Instruction in, const Value* pool) {
-        em_.mov_imm64(Reg::r10, reinterpret_cast<uint64_t>(pool + static_cast<uint16_t>(in.c2.cnst)));
-        em_.load(Reg::rax, Reg::r10, 0);
-        store(in.c2.rd, Reg::rax);
+        em_.mov_imm64(Reg::B, reinterpret_cast<uint64_t>(pool + static_cast<uint16_t>(in.c2.cnst)));
+        em_.load(Reg::A, Reg::B, 0);
+        store(in.c2.rd, Reg::A);
         return true;
     }
 
     // ---- doubles ----
-    bool arithmetic(size_t i, Sse o, bool may_be_negative_zero) {
+    bool arithmetic(size_t i, FpOp o, bool may_be_negative_zero) {
         const Instruction in = at(i);
-        em_.movsd_load(Xmm::x0, Reg::rdx, slot(in.r6.ra));
-        em_.sse_mem(o, Xmm::x0, Reg::rdx, slot(in.r6.rb));
+        em_.load_fp(Fp::F0, Reg::Window, slot(in.r6.ra));
+        em_.fp_mem(o, Fp::F0, Reg::Window, slot(in.r6.rb));
         if (may_be_negative_zero) normalize_zero();
         store_double(i, in.r6.rd);
         return true;
     }
     void compare_num(size_t i, uint32_t a, uint32_t b) {
-        em_.movsd_load(Xmm::x0, Reg::rdx, slot(a));
-        em_.ucomisd_mem(Xmm::x0, Reg::rdx, slot(b));
+        em_.load_fp(Fp::F0, Reg::Window, slot(a));
+        em_.fcmp_mem(Fp::F0, Reg::Window, slot(b));
         em_.jcc(Cond::P, side_exit(i));                   // unordered: a NaN or not a Double
     }
     bool set_num(size_t i, Cond c) {
@@ -1489,10 +1452,10 @@ private:
         return store_bool(in.r6.rd, c);
     }
     bool store_bool(uint32_t rd, Cond c) {
-        em_.setcc_eax(c);
-        em_.mov_imm64(Reg::r10, bits(Value::fromBool(false)));
-        em_.alu(Alu::Or, Reg::rax, Reg::r10);
-        store(rd, Reg::rax);
+        em_.setcc_a(c);
+        em_.mov_imm64(Reg::B, bits(Value::fromBool(false)));
+        em_.alu(Alu::Or, Reg::A, Reg::B);
+        store(rd, Reg::A);
         return true;
     }
 
@@ -1504,32 +1467,20 @@ private:
 
     // A direct call reaches a named function, which has no captures.
     void no_current_closure() {
-        em_.load(Reg::r10, Reg::rcx, JIT_STATE(current_closure));
-        em_.mov_imm64(Reg::rax, bits(Value()));
-        em_.store(Reg::r10, 0, Reg::rax);
+        em_.load(Reg::B, Reg::State, JIT_STATE(current_closure));
+        em_.mov_imm64(Reg::A, bits(Value()));
+        em_.store(Reg::B, 0, Reg::A);
     }
 
-    // Copy the code into executable memory and resolve the per-instruction addresses. The
-    // pages are never writable and executable at the same time.
+    // Copy the code into executable memory and resolve the per-instruction addresses.
     bool publish() {
-        const std::vector<uint8_t>& bytes = em_.finish();
+        const std::vector<uint8_t>& bytes = em_.code();
         code_size_ = bytes.size();
-#if SKARN_HAS_JIT
-        code_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, code_size_, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        if (!code_) return false;
-        std::memcpy(code_, bytes.data(), code_size_);
-        DWORD old = 0;
-        if (!VirtualProtect(code_, code_size_, PAGE_EXECUTE_READ, &old)) return false;
-        FlushInstructionCache(GetCurrentProcess(), code_, code_size_);
-        unwind_.BeginAddress = static_cast<DWORD>(em_.offset_of(call_thunk_));
-        unwind_.EndAddress   = static_cast<DWORD>(em_.offset_of(call_thunk_end_));
-        unwind_.UnwindData   = static_cast<DWORD>(em_.offset_of(unwind_info_));
-        unwind_registered_   = RtlAddFunctionTable(&unwind_, 1, reinterpret_cast<DWORD64>(code_)) != 0;
-        if (!unwind_registered_) return false;
-#endif
+        if (!code_.publish(bytes, { em_.offset_of(call_thunk_), em_.offset_of(call_thunk_end_),
+                                    em_.offset_of(unwind_info_) })) return false;
         native_.resize(original.size());
         for (size_t i = 0; i < native_.size(); ++i)
-            native_[i] = code_ + em_.offset_of(translated_[i] ? body_[i] : exit_[i]);
+            native_[i] = code_.base() + em_.offset_of(translated_[i] ? body_[i] : exit_[i]);
         for (size_t f = 0; f < fn_native_.size(); ++f) fn_native_[f] = native_[vm_.fn_table[f].code_offset];
         state.return_table = reinterpret_cast<uint64_t>(native_.data())
                            - 2 * reinterpret_cast<uint64_t>(code_base_);

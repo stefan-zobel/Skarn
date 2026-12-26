@@ -220,6 +220,7 @@ int main(int argc, char** argv) {
     run("select_io_stop",           test_select_io_stop);
     run("actor_send_cycle",         test_actor_send_cycle);
     run("jit_emitter",              test_jit_emitter);
+    run("jit_emitter_a64",          test_jit_emitter_a64);
     run("jit_ops",                  test_jit_ops);
     run("jit_num_ops",              test_jit_num_ops);
     run("jit_alloc",                test_jit_alloc);

@@ -101,7 +101,10 @@
     <ClInclude Include="Instruction.h" />
     <ClInclude Include="Interpreter.h" />
     <ClInclude Include="Jit.h" />
+    <ClInclude Include="JitMemory.h" />
+    <ClInclude Include="JitOps.h" />
     <ClInclude Include="X64Emitter.h" />
+    <ClInclude Include="A64Emitter.h" />
     <ClInclude Include="NumericOps.h" />
     <ClInclude Include="Opcodes.h" />
     <ClInclude Include="Platform.h" />

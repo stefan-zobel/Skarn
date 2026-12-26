@@ -2192,7 +2192,7 @@ SKARN_NOINLINE static SKARN_LOOP_SEGMENT(".text$a") void run_switch_loop(Context
     run_switch_body<false>(ctx);
 }
 
-#ifdef _WIN32
+#if SKARN_HAS_JIT
 SKARN_NOINLINE static SKARN_LOOP_SEGMENT(".jitloop") void run_switch_loop_jit(Context* ctx) {
     run_switch_body<true>(ctx);
 }
@@ -2294,17 +2294,24 @@ static void run_switch(Context* ctx) {
 // Heap::add_root(&local) pairing in vmcore.cpp unbalanced, so the root list can point at
 // a dead frame. Today's drivers propagate the fault straight out and drop the Heap, so it
 // does not bite -- but a REPL, or anything that reuses a Heap across runs, must not.
+static void run_either_loop(Context* ctx) {
+#if SKARN_HAS_JIT
+    if (ctx->vm && ctx->vm->jit) { run_switch_loop_jit(ctx); return; }
+#endif
+    run_switch_loop(ctx);
+}
+
 SKARN_NOINLINE
 static void run_switch(Context* ctx) {
     if (!vm_signals::ensure_installed()) {   // opt-out / sanitizer build: no frame at all
-        run_switch_loop(ctx);
+        run_either_loop(ctx);
         return;
     }
     vm_signals::Landing land;
 
     if (sigsetjmp(land.jb, /*savemask=*/1) == 0) {
         vm_signals::Arm arm(land);
-        run_switch_loop(ctx);
+        run_either_loop(ctx);
         return;                              // normal HALT path; arm's destructor retracts
     }
 

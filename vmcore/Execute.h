@@ -69,12 +69,13 @@ struct TaskEntry {
     Isolate*       isolate    = nullptr;   // this isolate's own record in it
 };
 
-// EXPERIMENTAL baseline translator to machine code (Jit.h), Windows x64 only and OFF by default.
-// A process-wide switch, read once by each root execute(); tasks and actors always interpret.
+// EXPERIMENTAL baseline translator to machine code (Jit.h), for Windows x64 and macOS
+// arm64 only and OFF by default. A process-wide switch, read once by each root execute(); tasks
+// and actors always interpret.
 //   On     -- translate what has a template, and enter it where a longer stretch of it begins.
 //   Stress -- enter at every translated instruction and leave again behind it, so the two
 //             engines take turns. Slow; it exists to test the crossings between them.
-#if defined(_WIN32) && defined(_M_X64)
+#if (defined(_WIN32) && defined(_M_X64)) || (defined(__APPLE__) && defined(__aarch64__))
 #  define SKARN_HAS_JIT 1
 #else
 #  define SKARN_HAS_JIT 0
