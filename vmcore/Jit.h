@@ -8,6 +8,8 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <new>
+#include <unordered_map>
 #include <vector>
 
 #include "Platform.h"
@@ -64,12 +66,26 @@
 //     On macOS a fault is a signal and leaves by siglongjmp, which unwinds nothing. There
 //     generated code keeps its return address in an ordinary frame record.
 //
-// HOW CONTROL GETS IN. execute() runs a private copy of the bytecode. At a function's first
-// instruction and at a loop's head that copy holds JIT_ENTRY_OPCODE instead of the original
-// word, which is kept in `original`. The interpreter then enters generated code there. After
-// a side exit it executes the ORIGINAL word at the exit index, never the patched one, so
-// every round trip makes progress. A function may hold instructions that have no template:
-// the interpreter executes those and enters again behind them.
+// HOW CONTROL GETS IN. execute() runs a private copy of the bytecode. At certain instructions
+// that copy holds JIT_ENTRY_OPCODE instead of the original word, which is kept in `original`; the
+// interpreter then calls run(). After a side exit it executes the ORIGINAL word at the exit
+// index, never the patched one, so every round trip makes progress. A function may hold
+// instructions that have no template: the interpreter executes those and enters again behind them.
+//
+// WHEN A FUNCTION IS TRANSLATED. At first only function starts and loop heads are patched, and
+// run() merely counts. A function that was passed often enough (Tuning::hot) is translated and
+// entered on the spot, in the middle of a loop too: all its values are in the window already.
+// Its code is appended to what exists. A transfer to an instruction without code goes through the
+// table native_, whose default is the COLD EXIT; that is why register A holds the bytecode
+// address of the target at every jump through that table.
+//
+// WHEN AN ENTRY IS TAKEN BACK. A switch between the engines costs as much as interpreting about
+// five instructions (WORTHWHILE), so an entry behind which generated code leaves again sooner
+// makes a program slower. An entry used often is therefore examined: its function runs for a while in a
+// COUNTING version, which takes every instruction off a budget and leaves when that is used up.
+// If the entry's runs were too short on average its original word comes back. Nothing else
+// happens to the code, which other generated code may still reach. The verdict depends on the
+// program alone, never on a clock, so runs are repeatable and all platforms agree.
 //
 // DOUBLES need no type check of their own. Every Value that is not a Double has the bit
 // pattern of a NaN, so an operand of another type makes a result or a comparison unordered,
@@ -110,7 +126,24 @@ struct JitState {
     Value          undefined;                   // the mark of an empty map slot
     uint64_t*      objects_alloced = nullptr;
     uint64_t*      bytes_alloced   = nullptr;
+    int64_t        budget          = 0;         // of the counting version, see run_counted()
 };
+
+// The numbers behind the two decisions described above.
+struct Tuning {
+    uint32_t hot;           // translate a function after this many passes
+    uint32_t first_check;   // examine an entry after this many uses; 0 = never
+    uint32_t runs;          // ... over this many runs
+};
+// ... and keep it if they average this many instructions.
+inline constexpr int32_t WORTHWHILE = 5;
+constexpr Tuning tuning_for(JitMode mode) {
+    switch (mode) {
+    case JitMode::Eager:  return { 1, 8, 4 };
+    case JitMode::Stress: return { 1, 0, 0 };
+    default:              return { 200, 2048, 64 };
+    }
+}
 
 // The map opcodes as functions that generated code may call: `w` is the register window, `raw`
 // the instruction word. False = nothing was done, the interpreter must execute the instruction
@@ -164,7 +197,9 @@ bool map_call(Value* w, uint32_t raw) noexcept {
 
 inline std::atomic<uint8_t>  g_mode{ static_cast<uint8_t>(JitMode::Off) };
 inline std::atomic<uint64_t> g_programs{ 0 }, g_translated{ 0 }, g_instructions{ 0 },
-                             g_entry_points{ 0 }, g_code_bytes{ 0 }, g_translate_ns{ 0 }, g_entries{ 0 };
+                             g_entry_points{ 0 }, g_code_bytes{ 0 }, g_translate_ns{ 0 }, g_entries{ 0 },
+                             g_functions{ 0 }, g_checks{ 0 }, g_removed{ 0 };
+inline std::atomic<size_t>   g_code_capacity{ 0 };     // for tests: 0 = by the program's size
 inline std::atomic<uint64_t> g_exits[256]{};
 
 // The natives with a template of their own. The program's native table must hold exactly these
@@ -178,8 +213,8 @@ public:
     std::vector<uint8_t>  frame_of;    // instruction index -> its function's frame size
     uint64_t              entries = 0;
 
-    // Translate `padded` (the program plus its HALT padding) and patch the entry points into
-    // it. Returns null when there is nothing worth translating, and then changes nothing.
+    // Prepare `padded` (the program plus its HALT padding) for translation: patch the places where
+    // passes are counted into it. Returns null when nothing can be translated, and then changes nothing.
     static std::unique_ptr<JitCode> build(std::vector<uint32_t>& padded, size_t program_size,
                                           uint8_t top_frame_size, VM& vm, VM_Resources& res,
                                           JitMode mode, InlineNatives natives) {
@@ -187,31 +222,17 @@ public:
         for (size_t f = 0; f < vm.fn_table_size; ++f)
             if (vm.fn_table[f].code_offset >= program_size) return nullptr;
         if (!CodeMemory::cpu_supported()) return nullptr;
-        const auto t0 = std::chrono::steady_clock::now();
+        const Timer timer;
         std::unique_ptr<JitCode> jc(new JitCode(padded, program_size, top_frame_size, vm, res, natives));
         for (size_t f = 0; f < vm.fn_table_size; ++f)     // two functions at one place
             if (jc->frame_of[vm.fn_table[f].code_offset] != vm.fn_table[f].frame_size) return nullptr;
+        jc->tuning_      = tuning_for(mode);
         jc->single_step_ = mode == JitMode::Stress;
-        jc->select(mode);
-        if (jc->entry_points_.empty()) return nullptr;
-        jc->translate();
-        if (!jc->em_.resolve()) {                         // too large for the short branches
-            jc->em_.restart(/*far_branches=*/true);
-            jc->translate();
-            if (!jc->em_.resolve()) return nullptr;
+        for (size_t i = 0; i < program_size; ++i) {
+            if (i == 0 || jc->is_fn_start_[i]) padded[i] = JIT_ENTRY_OPCODE;
+            const uint32_t head = jc->branch_target(i);
+            if (head != NONE && head <= i) padded[head] = JIT_ENTRY_OPCODE;
         }
-        if (!jc->publish()) return nullptr;
-        for (const uint32_t i : jc->entry_points_) padded[i] = JIT_ENTRY_OPCODE;
-        const auto t1 = std::chrono::steady_clock::now();
-
-        uint64_t n = 0;
-        for (const uint8_t t : jc->translated_) n += t;
-        g_programs     += 1;
-        g_translated   += n;
-        g_instructions += program_size;
-        g_entry_points += jc->entry_points_.size();
-        g_code_bytes   += jc->code_size_;
-        g_translate_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
         return jc;
     }
 
@@ -222,23 +243,36 @@ public:
     JitCode(const JitCode&)            = delete;
     JitCode& operator=(const JitCode&) = delete;
 
-    // Run generated code from instruction `index` until it hands control back. The caller has
-    // set state.window / rsp / depth. Returns the index of the instruction to interpret next.
+    // The interpreter met a patched word at `index` and has set state.window / rsp / depth. Count,
+    // translate or run generated code until that hands control back, whichever is due. Returns
+    // the index of the instruction to interpret next.
     uint32_t run(uint32_t index) {
-        ++entries;
-        // The committed ends move only when the interpreter grows a stack, i.e. between runs.
-        state.window_limit = res_.reg_committed_end() - WINDOW_MARGIN;
-        state.rsp_limit    = res_.ret_committed_end() - 1;
-        if (vm_.heap) state.heap_limit = vm_.heap->bump_limit();       // likewise
-        const uint32_t at = reinterpret_cast<EntryFn>(const_cast<uint8_t*>(code_.base()))(&state, native_[index]);
-        ++exits_[original[at] & 0xFFu];
-        return at;
+        if (!translated_[index] && !warm_up(index)) return index;
+        for (;;) {
+            if (--count_[index] == 0) {
+                start_check(index);
+                if (!translated_[index]) return index;        // it ended in give_up()
+            }
+            index = checking_ ? run_counted(index) : enter(index);
+            // Generated code left for a function that has none yet. The interpreter will execute
+            // the original word there and not come by here, so this pass must be counted now.
+            if (translated_[index] || padded_[index] != JIT_ENTRY_OPCODE || !warm_up(index)) return index;
+        }
     }
 
     // Kept equal to the interpreter's own margin (asserted in Interpreter.h).
     static constexpr int WINDOW_MARGIN = 512;
 
 private:
+    // Adds its lifetime to the time spent on translation.
+    struct Timer {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Timer() {
+            g_translate_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - t0).count());
+        }
+    };
+
     using EntryFn = uint32_t (*)(JitState*, const void*);
 #if defined(__aarch64__)
     using Emitter = A64Emitter;
@@ -255,34 +289,52 @@ private:
     // before the next one without a template; a switch between the engines costs about as much
     // as interpreting a few.
     static constexpr uint32_t MIN_RUN = 4;
+    // What a call or a return takes off the budget: enough to make the run worthwhile, because
+    // taking its entry back would save no switch, only move it to the other function.
+    static constexpr int32_t  TRANSFER_COST = WORTHWHILE;
+    // While one entry is examined, how far a run from another may go, and how many there may be.
+    static constexpr int64_t  OTHER_BUDGET = 4096;
+    static constexpr uint32_t OTHER_RUNS   = 1024;
     static constexpr uint32_t MAX_INLINE_FIELDS = 64;      // NEW_STRUCT clears them one by one
     static constexpr uint32_t MAX_INLINE_BYTES  = 1024;    // likewise BYTES_NEW_CAP, in words
 
     size_t                   n_;             // program size without the padding
+    uint32_t*                padded_;        // the program as the interpreter sees it
     const uint8_t*           code_base_;     // bytecode origin, for the return addresses CALL stores
     const VM&                vm_;
     VM_Resources&            res_;
     InlineNatives            natives_;
     std::vector<uint32_t>    region_of_;     // instruction index -> first index of its function
     std::vector<uint8_t>     is_fn_start_;
-    std::vector<uint8_t>     translated_;
-    std::vector<uint32_t>    entry_points_;
-    std::vector<const void*> native_;        // instruction index -> native address (or its exit stub)
+    std::vector<uint8_t>     translated_;    // has code of its own; all 0 in a function not yet translated
+    std::vector<uint32_t>    count_;         // by function start: passes so far. Once translated, by entry:
+    std::vector<uint8_t>     round_;         //   uses left until the next check, and the checks it passed
+    std::vector<const void*> native_;        // instruction index -> native address, or the cold exit
     std::vector<const void*> fn_native_;     // the same by function id; its address is in the code
     uint64_t                 exits_[256]{};  // side exits by the opcode handed back
     Emitter                  em_;
-    std::vector<Label>       body_, exit_;
+    uint32_t                 first_ = 0, last_ = 0;    // the function being translated: [first_, last_)
+    std::vector<Label>       body_, exit_;             // by index - first_
     std::vector<uint8_t>     exit_used_;
     std::vector<std::function<void()>> out_of_line_;   // the rarer paths, emitted behind all bodies
+    Tuning                   tuning_{};
     bool                     single_step_ = false;   // Stress: leave after every instruction
-    Label                    common_exit_ = 0;
-    Label                    call_thunk_ = 0, call_thunk_end_ = 0, unwind_info_ = 0;
+    bool                     counting_    = false;   // emit the counting version
+    Label                    common_exit_ = 0, call_thunk_ = 0;     // in the shared part, see begin_code()
+    size_t                   common_exit_at_ = 0, call_thunk_at_ = 0;
+    const void*              cold_exit_ = nullptr;
     CodeMemory               code_;
-    size_t                   code_size_ = 0;
 
-    JitCode(const std::vector<uint32_t>& padded, size_t program_size, uint8_t top_frame_size,
+    // The examination of an entry. `other_code_` is what native_ held for its function before.
+    struct Check { uint32_t entry = 0, first = 0, runs = 0, others = 0; int64_t left = 0; };
+    bool                     checking_ = false;
+    Check                    check_;
+    std::vector<const void*> other_code_;
+    std::unordered_map<uint32_t, std::vector<const void*>> counting_code_;   // by function start, once made
+
+    JitCode(std::vector<uint32_t>& padded, size_t program_size, uint8_t top_frame_size,
             VM& vm, VM_Resources& res, InlineNatives natives)
-        : original(padded), n_(program_size),
+        : original(padded), n_(program_size), padded_(padded.data()),
           code_base_(reinterpret_cast<const uint8_t*>(padded.data())), vm_(vm), res_(res), natives_(natives) {
         state.frame_size_base = res.get_frame_size_base();
         state.closure_base    = res.get_closure_base();
@@ -313,6 +365,178 @@ private:
             frame_of[i]   = frame_of[i - 1];
         }
         translated_.assign(total, 0);
+        count_.assign(total, 0);
+        round_.assign(total, 0);
+    }
+
+    // Run generated code from `index` until it hands control back.
+    uint32_t enter(uint32_t index) {
+        ++entries;
+        // The committed ends move only when the interpreter grows a stack, i.e. between runs.
+        state.window_limit = res_.reg_committed_end() - WINDOW_MARGIN;
+        state.rsp_limit    = res_.ret_committed_end() - 1;
+        if (vm_.heap) state.heap_limit = vm_.heap->bump_limit();       // likewise
+        const uint32_t at = reinterpret_cast<EntryFn>(const_cast<uint8_t*>(code_.base()))(&state, native_[index]);
+        ++exits_[original[at] & 0xFFu];
+        return at;
+    }
+
+    // ---- when to translate ----
+
+    // Count a pass through `index`, whose function has no code yet. Returns whether to enter it now.
+    SKARN_NOINLINE bool warm_up(uint32_t index) noexcept {
+        const uint32_t first = region_of_[index];
+        if (++count_[first] < tuning_.hot) return false;
+        const Timer timer;
+        try {
+            translate_function(first);
+        } catch (const std::bad_alloc&) {
+            give_up();
+        }
+        return translated_[index] && padded_[index] == JIT_ENTRY_OPCODE;
+    }
+
+    // Interpret from now on. Nothing is left that would call run().
+    void give_up() noexcept {
+        std::copy(original.begin(), original.end(), padded_);
+        std::fill(translated_.begin(), translated_.end(), uint8_t{ 0 });
+        checking_ = false;
+    }
+
+    void set_function(uint32_t first) {
+        first_ = first;
+        last_  = first + 1;
+        while (last_ < n_ && !is_fn_start_[last_]) ++last_;
+    }
+
+    void translate_function(uint32_t first) {
+        set_function(first);
+        std::copy(original.begin() + first_, original.begin() + last_, padded_ + first_);
+        if (!code_.base() && !begin_code()) { give_up(); return; }
+        uint64_t n = 0;
+        for (size_t i = first_; i < last_; ++i) n += translated_[i] = supported(i);
+        if (n == 0) return;
+        if (!emit_code(native_)) {
+            std::fill(translated_.begin() + first_, translated_.begin() + last_, uint8_t{ 0 });
+            return;
+        }
+        update_functions();
+        const std::vector<uint32_t> entry_points = select();
+        for (const uint32_t i : entry_points) {
+            padded_[i] = JIT_ENTRY_OPCODE;
+            count_[i]  = tuning_.first_check;
+        }
+        g_functions    += 1;
+        g_translated   += n;
+        g_entry_points += entry_points.size();
+    }
+
+    // Emit code for the current function and enter its addresses into `table`. False = there is
+    // no room for it, or (after give_up) no code at all any more.
+    bool emit_code(std::vector<const void*>& table) {
+        em_.restart(/*far_branches=*/false);
+        translate();
+        if (!em_.resolve()) {                             // too large for the short branches
+            em_.restart(/*far_branches=*/true);
+            translate();
+            if (!em_.resolve()) return false;
+        }
+        if (!code_.fits(em_.size())) return false;
+        const uint8_t* const at = code_.base() + code_.size();
+        if (!code_.append(em_.code())) { give_up(); return false; }
+        g_code_bytes += em_.size();
+        for (size_t i = first_; i < last_; ++i)
+            if (translated_[i]) table[i] = at + em_.offset_of(body_[i - first_]);
+        return true;
+    }
+
+    // Let the function table follow native_ for the current function.
+    void update_functions() {
+        for (size_t f = 0; f < fn_native_.size(); ++f)
+            if (vm_.fn_table[f].code_offset == first_ && translated_[first_]) fn_native_[f] = native_[first_];
+    }
+
+    // ---- when to take an entry back ----
+
+    // `index` was used often. Switch its function to the counting version, unless another entry is
+    // being examined: then this one's turn comes later.
+    SKARN_NOINLINE void start_check(uint32_t index) noexcept {
+        count_[index] = tuning_.first_check << (std::min)(round_[index], uint8_t{ 16 });
+        if (checking_ || tuning_.first_check == 0) return;
+        const Timer    timer;
+        const uint32_t first = region_of_[index];
+        set_function(first);
+        try {
+            auto made = counting_code_.find(first);
+            if (made == counting_code_.end()) {
+                std::vector<const void*> table(native_.size(), nullptr);
+                counting_ = true;
+                const bool ok = emit_code(table);
+                counting_ = false;
+                if (!ok) { count_[index] = 0; return; }       // 0 = not before 2^32 uses, i.e. never
+                made = counting_code_.emplace(first, std::vector<const void*>(table.begin() + first_,
+                                                                              table.begin() + last_)).first;
+            }
+            other_code_.assign(native_.begin() + first_, native_.begin() + last_);
+            for (size_t i = first_; i < last_; ++i)
+                if (translated_[i]) native_[i] = made->second[i - first_];
+        } catch (const std::bad_alloc&) {
+            counting_     = false;
+            count_[index] = 0;
+            return;
+        }
+        update_functions();
+        check_    = { index, first, 0, 0, int64_t{ tuning_.runs } * WORTHWHILE };
+        checking_ = true;
+        g_checks += 1;
+    }
+
+    // Run from `index` while an entry is examined. Every run is bounded, so the slower version
+    // cannot stay in use, not even if the entry in question is never met again.
+    SKARN_NOINLINE uint32_t run_counted(uint32_t index) {
+        const bool examined = index == check_.entry;
+        const uint32_t caller = return_index();
+        state.budget = examined ? check_.left : OTHER_BUDGET;
+        const uint32_t at = enter(index);
+        // A transfer straight to where no code is was no gain. A call may also have been made by
+        // another function, which is not charged for it.
+        if (!translated_[at] && (at == caller || (is_fn_start_[at] && called_by_examined())))
+            state.budget += TRANSFER_COST - 1;
+        const bool     used_up = state.budget <= TRANSFER_COST;
+        if (examined) {
+            check_.left = state.budget;
+            ++check_.runs;
+            if (used_up)                          end_check(/*keep=*/true);
+            else if (check_.runs >= tuning_.runs) end_check(/*keep=*/false);
+        } else if (used_up || ++check_.others >= OTHER_RUNS) {
+            end_check(/*keep=*/true);
+        }
+        return at;
+    }
+
+    [[nodiscard]] bool called_by_examined() const {
+        const uint32_t back = return_index();
+        return back != NONE && region_of_[back - 1] == check_.first;
+    }
+    // Where the current function returns to, or NONE.
+    [[nodiscard]] uint32_t return_index() const {
+        if (state.depth == 0) return NONE;
+        return static_cast<uint32_t>((reinterpret_cast<const uint8_t*>(state.rsp[-1].old_ip) - code_base_) / 4);
+    }
+
+    void end_check(bool keep) {
+        set_function(check_.first);
+        std::copy(other_code_.begin(), other_code_.end(), native_.begin() + first_);
+        update_functions();
+        checking_ = false;
+        const uint32_t i = check_.entry;
+        if (keep) {
+            if (round_[i] < 16) ++round_[i];
+            count_[i] = tuning_.first_check << round_[i];
+        } else {
+            padded_[i] = original[i];
+            g_removed += 1;
+        }
     }
 
     [[nodiscard]] Instruction at(size_t i) const { return Instruction::from_raw(original[i]); }
@@ -434,31 +658,32 @@ private:
         }
     }
 
-    // Decide what to translate and where the interpreter may enter.
-    void select(JitMode mode) {
-        for (size_t i = 0; i < n_; ++i) translated_[i] = supported(i);
-        std::vector<uint8_t> entry(n_, 0);
-        if (mode == JitMode::Stress) {              // enter at every instruction
-            for (size_t i = 0; i < n_; ++i) entry[i] = translated_[i];
+    // Where the interpreter may enter the current function.
+    [[nodiscard]] std::vector<uint32_t> select() const {
+        std::vector<uint8_t> entry(last_ - first_, 0);
+        if (single_step_) {                         // at every instruction
+            std::copy(translated_.begin() + first_, translated_.begin() + last_, entry.begin());
         } else {
-            // Where interpreted code may find generated code ahead: a function's start, a loop's
+            // Where interpreted code may find generated code ahead: the function's start, a loop's
             // head, behind an instruction it had to execute itself, and where a call returns to.
-            for (size_t i = 0; i < n_; ++i) {
-                if (i == 0 || is_fn_start_[i] || !translated_[i - 1] || is_call(i - 1)) entry[i] = 1;
+            for (size_t i = first_; i < last_; ++i) {
+                if (i == first_ || !translated_[i - 1] || is_call(i - 1)) entry[i - first_] = 1;
                 const uint32_t head = branch_target(i);
-                if (head != NONE && head <= i) entry[head] = 1;
+                if (head != NONE && head <= i && head >= first_) entry[head - first_] = 1;
             }
             // How many instructions run from i before one without a template. An instruction that
             // leaves for elsewhere counts as a long run: what follows is generated code too.
             uint32_t run = 0;
-            for (size_t i = n_; i-- > 0; ) {
+            for (size_t i = last_; i-- > first_; ) {
                 const bool leaves = is_call(i) || op(i) == OpCode::J || op(i) == OpCode::RET;
                 run = !translated_[i] ? 0 : leaves ? MIN_RUN : (std::min)(run + 1, MIN_RUN);
-                if (run < MIN_RUN) entry[i] = 0;
+                if (run < MIN_RUN) entry[i - first_] = 0;
             }
         }
-        for (size_t i = 0; i < n_; ++i)
-            if (entry[i]) entry_points_.push_back(static_cast<uint32_t>(i));
+        std::vector<uint32_t> entry_points;
+        for (uint32_t i = first_; i < last_; ++i)
+            if (entry[i - first_]) entry_points.push_back(i);
+        return entry_points;
     }
 
     [[nodiscard]] bool is_call(size_t i) const {
@@ -635,8 +860,30 @@ private:
         em_.alu(Alu::Cmp, Reg::A, Reg::B);
     }
 
-    Label side_exit(size_t i) { exit_used_[i] = 1; return exit_[i]; }
-    Label native(size_t i)    { return translated_[i] ? body_[i] : side_exit(i); }
+    // For an instruction of the current function, or the one right behind it.
+    Label side_exit(size_t i) { exit_used_[i - first_] = 1; return exit_[i - first_]; }
+    Label native(size_t i)    { return translated_[i] ? body_[i - first_] : side_exit(i); }
+
+    // Go to the start of a function. The address of one that has code is final and can be put
+    // into the jump, except while its counting version is in use.
+    void jump_to_start(uint32_t target) {
+        if (target == first_) { em_.jmp(native(target)); return; }
+        if (translated_[target] && !(checking_ && check_.first == target)) {
+            const Label there = em_.new_label();
+            em_.bind_outside(there, static_cast<const uint8_t*>(native_[target]) - (code_.base() + code_.size()));
+            em_.jmp(there);
+            return;
+        }
+        em_.mov_imm64(Reg::A, reinterpret_cast<uint64_t>(code_base_ + 4 * size_t{ target }));
+        jump_to_bytecode();
+    }
+    // Go to the code of the instruction whose bytecode address is in A. That address is
+    // code_base + 4 * index and the table holds 8 bytes per index, so with return_table =
+    // table - 2 * code_base the entry sits at return_table + 2 * A.
+    void jump_to_bytecode() {
+        em_.load(Reg::B, Reg::State, JIT_STATE(return_table));
+        em_.jmp_table(Reg::B, Reg::A);
+    }
 
     void clear_slots(uint32_t from, uint32_t to) {
         if (from >= to) return;
@@ -645,15 +892,16 @@ private:
         if (r < to) em_.store_fp(Reg::Window, slot(r), Fp::Undef);
     }
 
-    void translate() {
-        const size_t total = original.size();
-        body_.resize(total); exit_.resize(total);
-        exit_used_.assign(total, 0);
-        for (size_t i = 0; i < total; ++i) { body_[i] = em_.new_label(); exit_[i] = em_.new_label(); }
-        common_exit_    = em_.new_label();
-        call_thunk_     = em_.new_label();
-        call_thunk_end_ = em_.new_label();
-        unwind_info_    = em_.new_label();
+    // What all generated code shares: the way in, the ways out and the call to C++. Made when the
+    // first function is translated, so a program without a hot one has no executable memory.
+    bool begin_code() {
+        const size_t limit = g_code_capacity;
+        const size_t size  = limit ? limit : (std::min)((std::max)(n_ * 256, size_t{ 1 } << 20), size_t{ 64 } << 20);
+        if (!code_.reserve(size)) return false;
+        em_.restart(/*far_branches=*/false);
+        common_exit_ = em_.new_label();
+        call_thunk_  = em_.new_label();
+        const Label cold_exit = em_.new_label(), thunk_end = em_.new_label(), unwind_info = em_.new_label();
 
         em_.enter();                     // uint32_t (JitState*, const void* target): State, and A = target
         em_.load(Reg::Window, Reg::State, JIT_STATE(window));
@@ -662,27 +910,82 @@ private:
         load_constants();
         em_.jmp_reg(Reg::A);
 
-        for (size_t i = 0; i < n_; ++i) {
-            if (!translated_[i]) continue;
-            em_.bind(body_[i]);
-            const bool falls_through = instruction(i);
-            if (falls_through && (single_step_ || !translated_[i + 1])) em_.jmp(side_exit(i + 1));
-        }
-        for (const auto& path : out_of_line_) path();         // before the exits, which these use too
-        out_of_line_.clear();
-        // An instruction without generated code still needs an address: a RET may lead there.
-        for (size_t i = 0; i < total; ++i) {
-            if (translated_[i] && !exit_used_[i]) continue;
-            em_.bind(exit_[i]);
-            em_.mov_a_imm32(static_cast<uint32_t>(i));
-            em_.jmp(common_exit_);
-        }
-        em_.bind(common_exit_);
+        em_.bind(cold_exit);             // A = the bytecode address of an instruction without code
+        em_.mov_imm64(Reg::B, reinterpret_cast<uint64_t>(code_base_));
+        em_.alu(Alu::Sub, Reg::A, Reg::B);
+        em_.shift(Shift::Shr, Reg::A, 2);
+        em_.bind(common_exit_);          // A = the index to go on at
         em_.store(Reg::State, JIT_STATE(window), Reg::Window);
         em_.store(Reg::State, JIT_STATE(rsp),    Reg::Frames);
         em_.store(Reg::State, JIT_STATE(depth),  Reg::Depth);
         em_.leave();                     // returning A
+
         emit_call_thunk();
+        em_.bind(thunk_end);
+        em_.unwind_info(unwind_info);
+
+        // A jump by function number does not know the bytecode address: one stub per function does.
+        std::vector<Label> stubs(fn_native_.size());
+        for (size_t f = 0; f < stubs.size(); ++f) {
+            stubs[f] = em_.new_label();
+            em_.bind(stubs[f]);
+            em_.mov_a_imm32(vm_.fn_table[f].code_offset);
+            em_.jmp(common_exit_);
+        }
+        if (!em_.resolve() || !code_.fits(em_.size()) || !code_.append(em_.code())) return false;
+        if (!code_.register_unwind({ em_.offset_of(call_thunk_), em_.offset_of(thunk_end),
+                                     em_.offset_of(unwind_info) })) return false;
+        common_exit_at_ = em_.offset_of(common_exit_);
+        call_thunk_at_  = em_.offset_of(call_thunk_);
+        cold_exit_      = code_.base() + em_.offset_of(cold_exit);
+        native_.assign(original.size(), cold_exit_);
+        for (size_t f = 0; f < stubs.size(); ++f) fn_native_[f] = code_.base() + em_.offset_of(stubs[f]);
+        state.return_table = reinterpret_cast<uint64_t>(native_.data())
+                           - 2 * reinterpret_cast<uint64_t>(code_base_);
+        g_programs     += 1;
+        g_instructions += n_;
+        g_code_bytes   += em_.size();
+        return true;
+    }
+
+    // Emit the current function, for the place where the code memory goes on.
+    void translate() {
+        const size_t count = last_ - first_;
+        out_of_line_.clear();                                 // an attempt may have ended early
+        body_.resize(count); exit_.resize(count + 1);
+        exit_used_.assign(count + 1, 0);
+        for (Label& l : body_) l = em_.new_label();
+        for (Label& l : exit_) l = em_.new_label();
+        common_exit_ = em_.new_label();
+        call_thunk_  = em_.new_label();
+        em_.bind_outside(common_exit_, static_cast<int64_t>(common_exit_at_) - static_cast<int64_t>(code_.size()));
+        em_.bind_outside(call_thunk_,  static_cast<int64_t>(call_thunk_at_)  - static_cast<int64_t>(code_.size()));
+
+        for (size_t i = first_; i < last_; ++i) {
+            if (!translated_[i]) continue;
+            em_.bind(body_[i - first_]);
+            if (counting_) count_instruction(i);
+            const bool falls_through = instruction(i);
+            if (falls_through && (single_step_ || i + 1 == last_ || !translated_[i + 1])) em_.jmp(side_exit(i + 1));
+        }
+        for (const auto& path : out_of_line_) path();         // before the exits, which these use too
+        out_of_line_.clear();
+        for (size_t k = 0; k <= count; ++k) {
+            if (!exit_used_[k]) continue;
+            em_.bind(exit_[k]);
+            em_.mov_a_imm32(static_cast<uint32_t>(first_ + k));
+            em_.jmp(common_exit_);
+        }
+    }
+
+    // Take instruction i off the budget, or leave if that does not cover it.
+    void count_instruction(size_t i) {
+        const int32_t cost = is_call(i) || op(i) == OpCode::RET ? TRANSFER_COST : 1;
+        em_.load(Reg::A, Reg::State, JIT_STATE(budget));
+        em_.alu_imm(Alu::Cmp, Reg::A, cost);
+        em_.jcc(Cond::BE, side_exit(i));
+        em_.alu_imm(Alu::Sub, Reg::A, cost);
+        em_.store(Reg::State, JIT_STATE(budget), Reg::A);
     }
 
     void load_constants() {              // Tag, Undef and Zero, see the head of this file
@@ -784,7 +1087,7 @@ private:
             check_stacks(i);
             push_frame(i);
             no_current_closure();
-            em_.jmp(native(call_target(i)));
+            jump_to_start(call_target(i));
             return false;
         }
         case OpCode::RESOLVE_CALL: {      // the receiver is the first outgoing argument
@@ -835,7 +1138,7 @@ private:
         case OpCode::TCO_CALL:
             clear_slots(in.call.window_size, frame_of[i]);    // what a shrinking frame abandons
             no_current_closure();
-            em_.jmp(native(call_target(i)));
+            jump_to_start(call_target(i));
             return false;
         case OpCode::RET:
             clear_slots(1, frame_of[i]);                      // the dying frame, except its result
@@ -845,12 +1148,9 @@ private:
             em_.load_index8(Reg::A, Reg::B, Reg::Depth);
             em_.load(Reg::B, Reg::State, JIT_STATE(current_closure));
             em_.store(Reg::B, 0, Reg::A);
-            // old_ip is code_base + 4 * index and the table holds 8 bytes per index, so with
-            // return_table = table - 2 * code_base the entry sits at return_table + 2 * old_ip.
             em_.load(Reg::A, Reg::Frames, static_cast<int32_t>(offsetof(ReturnFrame, old_ip)));
             em_.load(Reg::Window, Reg::Frames, static_cast<int32_t>(offsetof(ReturnFrame, old_window)));
-            em_.load(Reg::B, Reg::State, JIT_STATE(return_table));
-            em_.jmp_table(Reg::B, Reg::A);
+            jump_to_bytecode();
             return false;
 
         case OpCode::AND_INT:             // the equal tags survive an AND and an OR
@@ -1227,8 +1527,6 @@ private:
         em_.begin_helper_call();
         load_constants();
         em_.end_helper_call();
-        em_.bind(call_thunk_end_);
-        em_.unwind_info(unwind_info_);
     }
 
     // Look the Int key of instruction i up. Falls through when it is there: Frames = its pair, and the
@@ -1470,21 +1768,6 @@ private:
         em_.load(Reg::B, Reg::State, JIT_STATE(current_closure));
         em_.mov_imm64(Reg::A, bits(Value()));
         em_.store(Reg::B, 0, Reg::A);
-    }
-
-    // Copy the code into executable memory and resolve the per-instruction addresses.
-    bool publish() {
-        const std::vector<uint8_t>& bytes = em_.code();
-        code_size_ = bytes.size();
-        if (!code_.publish(bytes, { em_.offset_of(call_thunk_), em_.offset_of(call_thunk_end_),
-                                    em_.offset_of(unwind_info_) })) return false;
-        native_.resize(original.size());
-        for (size_t i = 0; i < native_.size(); ++i)
-            native_[i] = code_.base() + em_.offset_of(translated_[i] ? body_[i] : exit_[i]);
-        for (size_t f = 0; f < fn_native_.size(); ++f) fn_native_[f] = native_[vm_.fn_table[f].code_offset];
-        state.return_table = reinterpret_cast<uint64_t>(native_.data())
-                           - 2 * reinterpret_cast<uint64_t>(code_base_);
-        return true;
     }
 
     #undef JIT_STATE

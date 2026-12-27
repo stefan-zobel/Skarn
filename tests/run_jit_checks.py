@@ -1,10 +1,12 @@
 # run_jit_checks.py -- whole programs through the baseline translator (`--jit`), against the interpreter.
 #
-# Runs every program below interpreted, with --jit and with --jit-stress, and demands
+# Runs every program below interpreted, with --jit, --jit-eager and --jit-stress, and demands
 #   1. the same results: the benchmarks' checksums, the raytracer's pinned image CRC, the self-tests of
 #      aes256. Timings are not compared;
 #   2. that generated code really ran: --jit-report must count entries into it. Otherwise a translator that
-#      quietly refuses every program would pass.
+#      quietly refuses every program would pass;
+#   3. the two decisions --jit makes: a short script is not translated at all, and in exitbench.skn the
+#      loops not worth translating are found.
 # Then it prints how much faster --jit was, from interleaved rounds. That table decides nothing: a shared
 # machine, a CI runner above all, is too noisy for a limit.
 #
@@ -31,6 +33,7 @@ IMAGE = re.compile(r"image\s+crc32 (\d+) -- matches the pinned value")
 WALL = re.compile(r"^\s*wall\s+(\d+) ms", re.M)
 AES_DONE = re.compile(r"^AES-256 demo: all known-answer tests passed\.$", re.M)
 ENTRIES = re.compile(r"\bentries=(\d+)")
+REMOVED = re.compile(r"\bremoved=(\d+)")
 TRANSLATED = re.compile(r"\btranslated=(\S+)")  # the same on every platform for the same program
 
 
@@ -54,9 +57,11 @@ PROGRAMS = [
     ("demo/bench/jitbench.skn", [], benchmark),
     ("demo/bench/codecbench.skn", [], benchmark),
     ("demo/bench/mapbench.skn", [], benchmark),
+    ("demo/bench/exitbench.skn", [], benchmark),
     ("demo/raytracer/main.skn", ["--preview", "--quiet"], raytracer),
     ("demo/aes256.skn", [], aes),
 ]
+SHORT = "let words = toVec(collect(split(\"a short script\", \" \")))\nprintln(len(words))\n"
 
 
 def main():
@@ -88,6 +93,11 @@ def main():
                 failures.append(what)
                 say(red("FAIL  {}: generated code was never entered".format(what)))
                 return None
+            removed = REMOVED.search(r.err)
+            if mode == "--jit" and "exitbench" in program and (not removed or int(removed.group(1)) == 0):
+                failures.append(what)
+                say(red("FAIL  {}: no entry was taken back".format(what)))
+                return None
             if mode == "--jit" and TRANSLATED.search(r.err):
                 translated[program] = TRANSLATED.search(r.err).group(1)
             return got
@@ -97,9 +107,18 @@ def main():
             say(red("FAIL  this driver has no translator: " + probe.err.strip().splitlines()[0]))
             return 1
 
+        short = Path(scratch) / "short.skn"
+        short.write_text(SHORT, encoding="utf-8")
+        r = run_driver(exe, ["--jit", "--jit-report", short], timeout=opts.timeout)
+        if r.code != 0 or r.out.strip() != "3" or "functions=0 " not in r.err:
+            failures.append("short script")
+            say(red("FAIL  a short script: exit {}, {!r}, {!r}".format(r.code, r.out, r.err)))
+        else:
+            say(green("PASS") + "  a short script is not translated")
+
         for program, args, read in PROGRAMS:
             want, ok = None, True
-            for mode in ["off", "--jit"] * max(1, opts.rounds) + ["--jit-stress"]:
+            for mode in ["off", "--jit"] * max(1, opts.rounds) + ["--jit-eager", "--jit-stress"]:
                 got = run(program, args, read, mode)
                 if got is None:
                     ok = False
@@ -112,7 +131,7 @@ def main():
                     say(red("FAIL  {} ({}): {} instead of {}".format(program, mode, results, want)))
                     ok = False
                     break
-                if mode != "--jit-stress":
+                if mode in ("off", "--jit"):
                     for kernel, ns in walls.items():
                         times.setdefault(kernel, {"off": [], "--jit": []})[mode].append(ns)
             if ok:

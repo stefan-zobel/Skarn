@@ -738,6 +738,10 @@ static void raise_access_violation(const Context* ctx, uintptr_t fault_addr, boo
 //
 // `Jit` selects the variant that may enter generated code (Jit.h). It is a template so that the
 // ordinary interpreter contains nothing of it at all.
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4102)           // the ordinary loop has no jump to execute_raw
+#endif
 template <bool Jit>
 SKARN_FORCEINLINE static inline void run_switch_body(Context* ctx) {
     const uint8_t* ip     = ctx->ip;
@@ -836,15 +840,12 @@ SKARN_FORCEINLINE static inline void run_switch_body(Context* ctx) {
     // block here leaves the loop body's indentation untouched, so the change stays a
     // readable diff instead of a 1300-line reindent.
     {
-        // Set by an exit from generated code: the original word to execute next, plus bit 32.
-        [[maybe_unused]] uint64_t unpatched = 0;
         for (;;) {
-            // `unpatched` is constant 0 unless Jit, so the ordinary loop keeps a plain fetch and
-            // immutable locals: it compiles to the same instructions as without the translator.
-            const uint32_t    raw   = (Jit && unpatched) ? static_cast<uint32_t>(unpatched)
-                                                         : *reinterpret_cast<const uint32_t*>(ip);
-            const Instruction instr = Instruction::from_raw(raw);
-            if constexpr (Jit) unpatched = 0;
+            // Only an exit from generated code assigns these again, and only if Jit: it jumps to
+            // execute_raw with an instruction's original word, so that neither loop pays for it.
+            uint32_t    raw   = *reinterpret_cast<const uint32_t*>(ip);
+            Instruction instr = Instruction::from_raw(raw);
+        execute_raw:
 
 #ifdef VM_COUNT_OPS
             ++vm_prof::op_counts[raw & 0xFFu];
@@ -2154,8 +2155,9 @@ SKARN_FORCEINLINE static inline void run_switch_body(Context* ctx) {
                             cfs    = jit.frame_of[at];
                             ip     = code_base + (static_cast<size_t>(at) << 2);
                         }
-                        unpatched = (uint64_t{ 1 } << 32) | jit.original[at];
-                        continue;
+                        raw   = jit.original[at];
+                        instr = Instruction::from_raw(raw);
+                        goto execute_raw;
                     }
                 }
                 // ILLEGAL -- raise SEH so run_switch's __except translates it, mirroring
@@ -2172,6 +2174,9 @@ SKARN_FORCEINLINE static inline void run_switch_body(Context* ctx) {
     #undef CHECK_KIND
     #undef GROW_CHECK
 }
+#ifdef _MSC_VER
+#  pragma warning(pop)
+#endif
 
 // The two dispatch functions. Deliberately noinline, and that is LOAD-BEARING: with LTCG the
 // compiler would otherwise inline the loop back into run_switch's __try scope, which makes every

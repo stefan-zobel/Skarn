@@ -233,6 +233,9 @@ int main(int argc, char** argv) {
     run("jit_fault",                test_jit_fault);
     run("jit_deep_recursion",       test_jit_deep_recursion);
     run("jit_gc_roots",             test_jit_gc_roots);
+    run("jit_hot",                  test_jit_hot);
+    run("jit_entries_removed",      test_jit_entries_removed);
+    run("jit_code_memory",          test_jit_code_memory);
     // Registered LAST on purpose: on the switch dispatcher a runaway loop can no
     // longer overflow the native stack, but the canary still guards its ~10M-instr
     // survival + r0 == 0 invariant (Release only; Debug prints SKIPPED).

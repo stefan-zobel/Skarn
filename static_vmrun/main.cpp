@@ -254,11 +254,11 @@ void print_usage() {
                  "               FIELD, so the object is never built. Codegen-only (same values),\n"
                  "               OFF by default, and dependent on inlining. --sroa-max-fields N\n"
                  "               caps the field count it will dissolve; 0 dissolves nothing\n"
-                 "  --jit        EXPERIMENTAL, Windows x64 and macOS arm64 only: translate the program's\n"
-                 "               arithmetic, field accesses, calls and small allocations to machine code.\n"
-                 "               Also valid with --run-bytecode. --jit-stress translates every supported\n"
-                 "               instruction on its own (slow, for testing), --jit-report prints a\n"
-                 "               tally to standard error\n";
+                 "  --jit        EXPERIMENTAL, Windows x64 and macOS arm64 only: translate functions that\n"
+                 "               run often to machine code. Also valid with --run-bytecode.\n"
+                 "               --jit-report prints a tally to standard error. For testing:\n"
+                 "               --jit-eager translates a function at its first call, --jit-stress\n"
+                 "               also returns to the interpreter after every instruction (slow)\n";
 }
 
 // Print the offending source line and a caret under the fault column. Only renders when
@@ -448,12 +448,12 @@ int main(int argc, char** argv) {
             sroa_on = true;  sroa_given = true;
         } else if (arg == "--no-sroa") {
             sroa_on = false; sroa_given = true;
-        } else if (arg == "--jit" || arg == "--jit-stress") {
+        } else if (arg == "--jit" || arg == "--jit-eager" || arg == "--jit-stress") {
             if (!SKARN_HAS_JIT) {
                 std::cerr << "error: " << arg << " is available on Windows x64 and macOS arm64 only\n";
                 return 2;
             }
-            set_jit_mode(arg == "--jit" ? JitMode::On : JitMode::Stress);
+            set_jit_mode(arg == "--jit" ? JitMode::On : arg == "--jit-eager" ? JitMode::Eager : JitMode::Stress);
         } else if (arg == "--jit-report") {
             jit_report = true;
         } else if (arg == "--sroa-report") {
@@ -492,9 +492,10 @@ int main(int argc, char** argv) {
             if (!wanted) return;
             JitStats s = jit_stats();
             std::cerr << "[jit] programs=" << s.programs << " translated=" << s.translated << "/"
-                      << s.instructions << " entry_points=" << s.entry_points << " code_bytes="
+                      << s.instructions << " functions=" << s.functions << " entry_points=" << s.entry_points << " code_bytes="
                       << s.code_bytes << " translate_us=" << s.translate_ns / 1000
-                      << " entries=" << s.entries << "\n";
+                      << " entries=" << s.entries
+                      << " checks=" << s.checks << " removed=" << s.removed << "\n";
             for (int shown = 0; shown < 8; ++shown) {       // the opcodes that cost most crossings
                 const OpEntry* top = nullptr;
                 for (const OpEntry& e : OpList)

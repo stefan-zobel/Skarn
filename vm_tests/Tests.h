@@ -14,6 +14,7 @@
 #include <thread>       // the concurrency probes: several execute() instances at once
 #include <atomic>       // ditto -- the ThreadSlotTable unit test's cross-thread flags
 #include <chrono>       // test_rooted_pool_release times one pool release
+#include <set>
 #include <optional>     // ... and holds the pool in an optional so reset() is the destructor
 #include "Assembler.h"
 #include "Disassembler.h"
@@ -34,6 +35,7 @@
 #include "ValueCodec.h"     // value graph <-> byte buffer -> test_value_codec_*
 #include "X64Emitter.h"     // the translator's two encoders -> test_jit_emitter*
 #include "A64Emitter.h"
+#include "Jit.h"            // vm_jit::g_code_capacity -> test_jit_code_memory
 
 // =============================================================================
 // Minimal test harness -- lets the suite FAIL THE BUILD (non-zero exit code).
@@ -2774,7 +2776,7 @@ inline void test_fault_probe() {
                              again_ok ? "PASS" : "FAIL");
     check(stack_ok && wild_ok && again_ok);
     for (int round = 0; round < 2; ++round)
-        for (const JitMode m : { JitMode::Off, JitMode::On, JitMode::Stress })
+        for (const JitMode m : { JitMode::Off, JitMode::Eager, JitMode::Stress })
             for (const bool int_key : { true, false }) check(fault_probe_map(m, int_key));
 }
 
@@ -10901,7 +10903,7 @@ inline JitRun jit_run(Assembler& as, const std::vector<uint32_t>& code, uint8_t 
 inline bool jit_same(Assembler& as, uint8_t top, JitRun* out = nullptr) {
     const auto   code   = as.assemble();
     const JitRun plain  = jit_run(as, code, top, JitMode::Off);
-    const JitRun on     = jit_run(as, code, top, JitMode::On);
+    const JitRun on     = jit_run(as, code, top, JitMode::Eager);
     const JitRun stress = jit_run(as, code, top, JitMode::Stress);
     if (out) *out = plain;
     const bool ran = !SKARN_HAS_JIT || (on.entries > 0 && stress.entries > 0);
@@ -11245,7 +11247,7 @@ inline JitRun jit_run_world(Assembler& as, const std::vector<uint32_t>& code, ui
 inline bool jit_same_world(Assembler& as, uint8_t top, const JitWorld& w = {}, JitRun* out = nullptr) {
     const auto   code   = as.assemble();
     const JitRun plain  = jit_run_world(as, code, top, JitMode::Off, w);
-    const JitRun on     = jit_run_world(as, code, top, JitMode::On, w);
+    const JitRun on     = jit_run_world(as, code, top, JitMode::Eager, w);
     const JitRun stress = jit_run_world(as, code, top, JitMode::Stress, w);
     if (out) *out = plain;
     const bool ran = !SKARN_HAS_JIT || (on.entries > 0 && stress.entries > 0);
@@ -12012,7 +12014,7 @@ inline void test_jit_gc_roots() {
     as.call_native_id(0, 1, 2, 0, 0);         // GC_NTAB's native_collect
     as.J(OpCode::RET);
     const auto code = as.assemble();
-    for (const JitMode mode : { JitMode::Off, JitMode::On, JitMode::Stress }) {
+    for (const JitMode mode : { JitMode::Off, JitMode::Eager, JitMode::Stress }) {
         Heap heap;
         StringInterner interner;
         set_jit_mode(mode);
@@ -12032,6 +12034,357 @@ inline void test_jit_gc_roots() {
         set_jit_mode(JitMode::Off);
         check(mode == JitMode::Off || !SKARN_HAS_JIT || jit_stats().entries > before);
     }
+}
+
+// -----------------------------------------------------------------------------
+// When a function is translated and when an entry is taken back. IS_INT has no template, so it
+// makes generated code leave; it costs the program nothing else.
+// -----------------------------------------------------------------------------
+struct JitCounts { uint64_t functions = 0, checks = 0, removed = 0, entries = 0, halts = 0, bytes = 0; };
+
+// The program behaves alike in every mode; `on` is what the ordinary mode did.
+inline bool jit_lazy(Assembler& as, uint8_t top, JitCounts& on, const JitWorld& w = {}, JitRun* out = nullptr) {
+    const auto     code   = as.assemble();
+    const JitRun   plain  = jit_run_world(as, code, top, JitMode::Off, w);
+    const size_t   halt   = static_cast<size_t>(OpCode::HALT);
+    const JitStats before = jit_stats();
+    const JitRun   lazy   = jit_run_world(as, code, top, JitMode::On, w);
+    const JitStats after  = jit_stats();
+    on = { after.functions - before.functions, after.checks - before.checks, after.removed - before.removed,
+           after.entries - before.entries, after.exits[halt] - before.exits[halt],
+           after.code_bytes - before.code_bytes };
+    std::cout << "  functions " << on.functions << ", checks " << on.checks << ", removed " << on.removed
+              << ", entries " << on.entries << ", halts " << on.halts << "\n";
+    if (out) *out = plain;
+    const JitRun eager = jit_run_world(as, code, top, JitMode::Eager, w);
+    return plain == lazy && plain == eager && plain == jit_run_world(as, code, top, JitMode::Stress, w);
+}
+// i (in `i`) counts up to `limit` (in `i` + 1) in a loop that leaves after every few instructions.
+inline void jit_bad_loop(Assembler& as, const std::string& name, uint8_t i, int64_t limit) {
+    as.load_const(i, 0);
+    as.load_const(static_cast<uint8_t>(i + 1), limit);
+    as.label(name);
+    as.R6(OpCode::IS_INT, 7, i, 0);
+    as.C2(OpCode::INCR, i);
+    as.B(OpCode::BLT_INT, i, static_cast<uint8_t>(i + 1), name);
+}
+inline void jit_good_loop(Assembler& as, const std::string& name, uint8_t sum, uint8_t i, int64_t limit) {
+    as.load_const(sum, 0);
+    as.load_const(i, 0);
+    as.load_const(static_cast<uint8_t>(i + 1), limit);
+    as.label(name);
+    for (int k = 0; k < 4; ++k) as.R6(OpCode::ADD_INT, sum, sum, i);
+    as.C2(OpCode::INCR, i);
+    as.B(OpCode::BLT_INT, i, static_cast<uint8_t>(i + 1), name);
+}
+
+inline void test_jit_hot() {
+    std::cout << "=== jit_hot ===\n";
+    const bool here = SKARN_HAS_JIT != 0;
+    JitCounts  c;
+    for (const int64_t passes : { 20, 5000 }) {        // one loop, entered in the middle of its run
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        jit_good_loop(as, "top", 0, 1, passes);
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_lazy(as, 8, c, {}, &r));
+        check(r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(4 * (passes * (passes - 1) / 2))));
+        const uint64_t want = here && passes > 1000 ? 1 : 0;
+        check(c.functions == want && c.entries == want && c.halts == want && c.checks == 0);
+    }
+    {   // Generated code calls functions that have none yet, by every route, and some that never
+        // get any; a cold function calls a hot one and is returned to.
+        Assembler as;
+        const uint16_t point = as.define_struct("Point", { "x" });
+        as.declare_fn("hot", 6, 1);
+        const uint16_t rare = as.declare_fn("rare", 2, 1);
+        const uint16_t show = as.declare_fn("show", 3, 1);
+        as.declare_fn("often", 2, 1);
+        as.load_const(0, 0);
+        for (int k = 0; k < 3; ++k) {
+            as.load_const(3, 700);
+            as.CALL("hot");
+            as.R6(OpCode::ADD_INT, 0, 0, 3);
+        }
+        as.J(OpCode::HALT);
+        as.label("hot");                               // r0 = passes -> sum
+        as.R6(OpCode::MOV, 1, 0, 0);
+        as.load_const(0, 0);
+        as.load_const(2, 0);
+        as.LOAD_FN(3, rare);
+        as.NEW_STRUCT(4, point);
+        as.SET_PROP(4, 0, 1);
+        as.label("loop");
+        as.R6(OpCode::MOV, 6, 2, 0);
+        as.CALL("often");
+        as.R6(OpCode::ADD_INT, 0, 0, 6);
+        as.load_const(5, 63);
+        as.R6(OpCode::AND_INT, 5, 2, 5);
+        as.R6(OpCode::SUB_INT, 5, 5, 2);               // zero below 64 only
+        as.load_const(6, 0);
+        as.B(OpCode::BEQ_INT, 5, 6, "next");
+        as.load_const(6, -640);
+        as.B(OpCode::BNE_INT, 5, 6, "next");           // 640 <= i < 704: long after `hot` is hot
+        as.R6(OpCode::MOV, 6, 2, 0);
+        as.CALL("rare");
+        as.R6(OpCode::ADD_INT, 0, 0, 6);
+        as.R6(OpCode::MOV, 6, 2, 0);
+        as.CALL_INDIRECT(3, 1);
+        as.R6(OpCode::ADD_INT, 0, 0, 6);
+        as.R6(OpCode::MOV, 6, 4, 0);
+        as.RESOLVE_CALL(1, 0);
+        as.R6(OpCode::ADD_INT, 0, 0, 6);
+        as.label("next");
+        as.C2(OpCode::INCR, 2);
+        as.B(OpCode::BLT_INT, 2, 1, "loop");
+        as.J(OpCode::RET);
+        as.label("rare");
+        as.R6(OpCode::ADD_INT, 0, 0, 0);
+        as.J(OpCode::RET);
+        as.label("show");
+        as.R6(OpCode::IS_INT, 2, 0, 0);
+        as.GET_PROP(0, 0, 0);
+        as.J(OpCode::RET);
+        as.label("often");
+        as.C2(OpCode::INCR, 0);
+        as.J(OpCode::RET);
+        JitWorld w;
+        w.methods = 1;
+        w.traits.assign(BUILTIN_COUNT + 1, TRAIT_METHOD_NONE);
+        w.traits[BUILTIN_COUNT + point] = show;
+        JitRun r;
+        check(jit_lazy(as, 3, c, w, &r));
+        int64_t want = 0;
+        for (int64_t i = 0; i < 700; ++i) want += i + 1 + (i >= 640 ? 4 * i + 700 : 0);
+        check(r.fault.empty() && r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(3 * want)));
+        // `hot` and `often` in the first round, `rare` (128 calls each) in the second; `show` never
+        check(c.functions == (here ? 3u : 0u));
+    }
+    {   // Once the callee has code, calls by number stay in generated code.
+        Assembler as;
+        const uint16_t point = as.define_struct("Point", { "x" });
+        const uint16_t get   = as.declare_fn("get", 2, 1);
+        as.load_const(0, 0);
+        as.load_const(1, 5000);
+        as.load_const(2, 0);
+        as.LOAD_FN(3, get);
+        as.NEW_STRUCT(4, point);
+        as.SET_PROP(4, 0, 1);
+        as.label("loop");
+        as.R6(OpCode::MOV, 5, 4, 0);
+        as.CALL_INDIRECT(3, 1);
+        as.R6(OpCode::ADD_INT, 0, 0, 5);
+        as.R6(OpCode::MOV, 5, 4, 0);
+        as.RESOLVE_CALL(1, 0);
+        as.R6(OpCode::ADD_INT, 0, 0, 5);
+        as.C2(OpCode::INCR, 2);
+        as.B(OpCode::BLT_INT, 2, 1, "loop");
+        as.J(OpCode::HALT);
+        as.label("get");
+        as.GET_PROP(0, 0, 0);
+        as.J(OpCode::RET);
+        JitWorld w;
+        w.methods = 1;
+        w.traits.assign(BUILTIN_COUNT + 1, TRAIT_METHOD_NONE);
+        w.traits[BUILTIN_COUNT + point] = get;
+        check(jit_lazy(as, 5, c, w));
+        check(!here || (c.functions == 2 && c.entries < 500));
+    }
+}
+
+inline void test_jit_entries_removed() {
+    std::cout << "=== jit_entries_removed ===\n";
+    const bool here = SKARN_HAS_JIT != 0;
+    JitCounts  c;
+    {   // The bad loop's entry goes, the good loop behind it in the same function runs translated.
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        jit_bad_loop(as, "bad", 0, 9000);
+        jit_good_loop(as, "good", 2, 3, 3000);
+        jit_bad_loop(as, "bad2", 5, 9000);
+        for (int k = 0; k < 3; ++k) as.R6(OpCode::ADD_INT, 0, 0, 0);     // or it would get no entry
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_lazy(as, 8, c, {}, &r));
+        check(r.regs[2] == std::bit_cast<uint64_t>(Value::fromSigned48(4LL * 4498500)));
+        check(!here || (c.removed == 2 && c.checks == 2 && c.entries < 2 * 2300));
+    }
+    {   // A loop that leaves once per iteration but does enough in between is examined and kept,
+        // and examined again after twice as many uses.
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        as.load_const(0, 0);
+        as.load_const(1, 0);
+        as.load_const(2, 9000);
+        as.label("top");
+        for (int k = 0; k < 8; ++k) as.R6(OpCode::ADD_INT, 0, 0, 1);
+        as.R6(OpCode::IS_INT, 7, 0, 0);
+        as.C2(OpCode::INCR, 1);
+        as.B(OpCode::BLT_INT, 1, 2, "top");
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        check(jit_lazy(as, 8, c));
+        check(!here || (c.removed == 0 && c.checks == 2 && c.entries > 8000));
+    }
+    {   // The examined entry is never met again. The next loop starts out in the counting version
+        // and must get back to the ordinary one: a run in the former is short, so it would be left
+        // some fifty times.
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        jit_bad_loop(as, "bad", 0, 200 + 2048 + 10);
+        jit_good_loop(as, "good", 2, 3, 40000);
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        check(jit_lazy(as, 8, c));
+        check(!here || (c.checks == 1 && c.removed == 0 && c.entries < 2048 + 10 + 10 && c.halts == 1));
+    }
+    {   // A run of two instructions that returns into generated code: taking its entry back would
+        // only move the switch into the caller.
+        Assembler as;
+        as.declare_fn("leaf", 2, 1);
+        as.load_const(0, 0);
+        as.load_const(1, 9000);
+        as.label("top");
+        as.R6(OpCode::MOV, 8, 0, 0);
+        as.CALL("leaf");
+        as.C2(OpCode::INCR, 0);
+        as.B(OpCode::BLT_INT, 0, 1, "top");
+        as.J(OpCode::HALT);
+        as.label("leaf");
+        as.R6(OpCode::IS_INT, 1, 0, 0);
+        as.C2(OpCode::INCR, 0);
+        as.J(OpCode::RET);
+        check(jit_lazy(as, 8, c));
+        check(!here || (c.checks >= 1 && c.removed == 0));
+    }
+    {   // `second` is translated while an entry of `leaf` is examined. Its call must not be tied to
+        // the counting version, which would leave at once ever after.
+        Assembler as;
+        as.declare_fn("leaf",   3, 1);
+        as.declare_fn("first",  4, 1);
+        as.declare_fn("second", 5, 1);
+        as.load_const(1, 200 + 2048 + 10);             // the callee's first register
+        as.CALL("first");
+        as.load_const(1, 9000);
+        as.CALL("second");
+        as.J(OpCode::HALT);
+        as.label("first");                             // calls leaf(0) every time
+        as.load_const(1, 0);
+        as.label("loop1");
+        as.load_const(4, 0);
+        as.CALL("leaf");
+        as.C2(OpCode::INCR, 1);
+        as.B(OpCode::BLT_INT, 1, 0, "loop1");
+        as.J(OpCode::RET);
+        as.label("second");                            // calls leaf(1) once it is hot
+        as.load_const(1, 0);
+        as.load_const(2, 300);
+        as.label("loop2");
+        as.B(OpCode::BLT_INT, 1, 2, "skip");
+        as.load_const(5, 1);
+        as.CALL("leaf");
+        as.label("skip");
+        as.C2(OpCode::INCR, 1);
+        as.B(OpCode::BLT_INT, 1, 0, "loop2");
+        as.J(OpCode::RET);
+        as.label("leaf");
+        as.load_const(1, 0);
+        as.B(OpCode::BNE_INT, 0, 1, "quick");
+        as.R6(OpCode::IS_INT, 2, 0, 0);
+        as.label("quick");
+        for (int k = 0; k < 6; ++k) as.R6(OpCode::ADD_INT, 0, 0, 0);
+        as.J(OpCode::RET);
+        check(jit_lazy(as, 1, c));
+        check(!here || (c.functions == 3 && c.checks == 1 && c.entries < 2048 + 200));
+    }
+    for (const int64_t at : { 100, 200 + 2048 + 20, 6000 }) {   // a fault: cold, while counting, after
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        as.load_const(0, 0);
+        as.load_const(1, 9000);
+        as.load_const(2, at);
+        as.label("top");
+        as.R6(OpCode::IS_INT, 7, 0, 0);
+        as.R6(OpCode::SUB_INT, 3, 2, 0);
+        as.set_pos(4, 9);
+        as.R6(OpCode::DIV_INT, 4, 1, 3);
+        as.C2(OpCode::INCR, 0);
+        as.B(OpCode::BLT_INT, 0, 1, "top");
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_lazy(as, 8, c, {}, &r));
+        check(r.fault.find("division by zero at line 4") != std::string::npos);
+    }
+    {   // Collections all along, the counting version included.
+        Assembler as;
+        const uint16_t point = as.define_struct("Point", { "x", "next" });
+        as.declare_fn("unused", 1, 0);
+        as.load_const(0, 0);
+        as.load_const(1, 9000);
+        as.load_const(4, 0);
+        as.NEW_STRUCT(2, point);
+        as.SET_PROP(2, 0, 0);
+        as.label("top");
+        as.NEW_STRUCT(3, point);
+        as.SET_PROP(3, 0, 0);
+        as.SET_PROP(3, 1, 2);
+        as.R6(OpCode::IS_INT, 7, 0, 0);
+        as.GET_PROP(5, 3, 1);
+        as.GET_PROP(5, 5, 0);
+        as.R6(OpCode::ADD_INT, 4, 4, 5);
+        as.R6(OpCode::MOV, 2, 3, 0);
+        as.load_const(5, 0);
+        as.SET_PROP(2, 1, 5);
+        as.C2(OpCode::INCR, 0);
+        as.B(OpCode::BLT_INT, 0, 1, "top");
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        JitWorld w;
+        w.semi = 4 * 1024;
+        JitRun r;
+        check(jit_lazy(as, 8, c, w, &r));
+        check(r.fault.empty() && r.regs[4] == std::bit_cast<uint64_t>(Value::fromSigned48(8999LL * 8998 / 2)));
+        check(!here || c.checks >= 1);
+    }
+}
+
+// Code memory that is too small: for anything, for the second function, for the counting version.
+inline void test_jit_code_memory() {
+    std::cout << "=== jit_code_memory ===\n";
+    Assembler as;
+    as.declare_fn("work", 8, 1);
+    as.load_const(0, 0);
+    as.load_const(1, 3000);
+    as.label("top");
+    as.R6(OpCode::MOV, 8, 0, 0);
+    as.CALL("work");
+    as.R6(OpCode::IS_INT, 7, 0, 0);
+    as.C2(OpCode::INCR, 0);
+    as.B(OpCode::BLT_INT, 0, 1, "top");
+    as.J(OpCode::HALT);
+    as.label("work");
+    for (int k = 0; k < 40; ++k) as.R6(OpCode::ADD_INT, 0, 0, 0);
+    as.J(OpCode::RET);
+    std::set<uint64_t> functions;
+    for (size_t bytes = 256; bytes <= 8192; bytes += 256) {
+        vm_jit::g_code_capacity = bytes;
+        JitCounts c;
+        check(jit_lazy(as, 8, c));
+        check(c.bytes <= bytes);
+        functions.insert(c.functions);
+    }
+    vm_jit::g_code_capacity = 0;
+    check(!SKARN_HAS_JIT || functions == std::set<uint64_t>{ 0, 1, 2 });
 }
 
 // =============================================================================

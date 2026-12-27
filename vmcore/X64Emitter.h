@@ -33,6 +33,8 @@ public:
 
     Label new_label() { labels_.push_back(UNBOUND); return static_cast<Label>(labels_.size() - 1); }
     void  bind(Label l) { assert(labels_[l] == UNBOUND); labels_[l] = code_.size(); }
+    // A place outside this code, `offset` bytes from its first one: negative for what lies before it.
+    void  bind_outside(Label l, int64_t offset) { assert(labels_[l] == UNBOUND); labels_[l] = static_cast<size_t>(offset); }
     [[nodiscard]] size_t offset_of(Label l) const { assert(labels_[l] != UNBOUND); return labels_[l]; }
     [[nodiscard]] size_t size() const { return code_.size(); }
 
@@ -239,7 +241,7 @@ private:
     static constexpr uint8_t digit(Cond c)  { constexpr uint8_t t[] = { 2, 3, 4, 5, 6, 7, 0xA, 0xC, 0xD, 0xE }; return t[static_cast<uint8_t>(c)]; }
 
     Reg flags_of_ = Reg::rax;                    // which register the last shift computed
-    static constexpr size_t UNBOUND = static_cast<size_t>(-1);
+    static constexpr size_t UNBOUND = size_t{ 1 } << 62;
     struct Fixup { size_t at; Label target; };
 
     std::vector<uint8_t> code_;

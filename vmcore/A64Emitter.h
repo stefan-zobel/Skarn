@@ -32,6 +32,8 @@ public:
 
     Label new_label() { labels_.push_back(UNBOUND); return static_cast<Label>(labels_.size() - 1); }
     void  bind(Label l) { assert(labels_[l] == UNBOUND); labels_[l] = code_.size(); }
+    // A place outside this code, `offset` bytes from its first one: negative for what lies before it.
+    void  bind_outside(Label l, int64_t offset) { assert(labels_[l] == UNBOUND); labels_[l] = static_cast<size_t>(offset); }
     [[nodiscard]] size_t offset_of(Label l) const { assert(labels_[l] != UNBOUND); return labels_[l]; }
     [[nodiscard]] size_t size() const { return code_.size(); }
 
@@ -204,7 +206,7 @@ public:
     void unwind_info(Label here) { bind(here); }                  // none is needed, see Jit.h
 
 private:
-    static constexpr size_t   UNBOUND = static_cast<size_t>(-1);
+    static constexpr size_t   UNBOUND = size_t{ 1 } << 62;
     static constexpr uint32_t X16 = 16, X17 = 17, ZR = 31, V16 = 16, SP = 31;
     struct Fixup { size_t at; Label target; uint32_t bits; };     // a word offset of that many bits
 

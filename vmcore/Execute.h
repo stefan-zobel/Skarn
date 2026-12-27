@@ -72,7 +72,10 @@ struct TaskEntry {
 // EXPERIMENTAL baseline translator to machine code (Jit.h), for Windows x64 and macOS
 // arm64 only and OFF by default. A process-wide switch, read once by each root execute(); tasks
 // and actors always interpret.
-//   On     -- translate what has a template, and enter it where a longer stretch of it begins.
+//   On     -- translate a function once it proves hot, and take an entry into it back if
+//             generated code keeps leaving again soon behind it.
+//   Eager  -- the same with minimal thresholds: translate at the first pass. For tests, whose
+//             programs are too short to become hot.
 //   Stress -- enter at every translated instruction and leave again behind it, so the two
 //             engines take turns. Slow; it exists to test the crossings between them.
 #if (defined(_WIN32) && defined(_M_X64)) || (defined(__APPLE__) && defined(__aarch64__))
@@ -80,7 +83,7 @@ struct TaskEntry {
 #else
 #  define SKARN_HAS_JIT 0
 #endif
-enum class JitMode : uint8_t { Off, On, Stress };
+enum class JitMode : uint8_t { Off, On, Eager, Stress };
 void set_jit_mode(JitMode mode);          // no effect where SKARN_HAS_JIT is 0
 
 // Totals over every execute() that has ended in this process.
@@ -91,6 +94,9 @@ struct JitStats {
     uint64_t entry_points = 0;
     uint64_t code_bytes   = 0;
     uint64_t translate_ns = 0;
+    uint64_t functions    = 0;            // functions translated
+    uint64_t checks       = 0;            // entries examined for whether they pay ...
+    uint64_t removed      = 0;            // ... and found not to
     uint64_t entries      = 0;            // times the interpreter entered generated code
     uint64_t exits[256]   = {};           // ... and left it, by the opcode it was handed back
 };

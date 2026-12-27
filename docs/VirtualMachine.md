@@ -713,24 +713,34 @@ indeterminate if the two were inlined together.
 
 ## Baseline translator
 
-`skarnvm --jit` translates a program to machine code before it runs. It is experimental, off by default, and
-exists for Windows x64 and macOS arm64. `--jit-stress` returns to the interpreter after every instruction, for
-testing, and `--jit-report` prints a tally to standard error.
+`skarnvm --jit` translates the functions of a program that run often to machine code. It is experimental, off
+by default, and exists for Windows x64 and macOS arm64. `--jit-report` prints a tally to standard error. Two more
+modes are for testing: `--jit-eager` translates a function at its first call, `--jit-stress` also returns to the
+interpreter after every instruction.
 
 - **One template per opcode, shared by both machines.** `Jit.h` writes each template once, in the operations
   and register roles of `JitOps.h`; `X64Emitter.h` and `A64Emitter.h` encode them.
+- **A function is translated once it proves hot.** The interpreter counts passes through function starts and loop
+  heads. At 200 the function is translated and entered on the spot, in the middle of a loop too. A program
+  without a hot function allocates no executable memory.
+- **An entry that does not pay is taken back.** Switching between the engines costs about as much as interpreting
+  five instructions. A place where the interpreter often enters generated code is therefore examined: for a
+  while its function runs in a version that counts instructions, and if the runs are too short on average, that
+  place is interpreted from then on. The count depends on the program alone, never on a clock.
 - **Every value stays in the register window**, and calls write the same stacks the interpreter writes. The
   collector finds its roots where it always does, so generated code needs no stack maps.
 - **What a template cannot do goes back to the interpreter**, which executes exactly that instruction: an
   opcode without a template, an operand of an unexpected type, every fault, a stack that must grow, a heap
   that is full. Generated code calls C++ only for map operations that neither allocate nor raise. Results and
   error messages are therefore those of the interpreter.
-- **Executable memory** is never writable and executable at once. On macOS it is mapped with `MAP_JIT`; a
+- **Executable memory** is one reserved area that translated functions are appended to. It is never writable and
+  executable at once. On macOS it is mapped with `MAP_JIT`; a
   program signed for the hardened runtime needs the entitlement `com.apple.security.cs.allow-jit`. If the
   memory cannot be had, the program is interpreted.
 - Only the program itself is translated; tasks and actors are interpreted.
 
 `tests/run_jit_checks.py` runs whole programs interpreted and translated and compares their results.
+`demo/bench/exitbench.skn` holds loops that a careless translator would make slower.
 
 ## Invariants
 

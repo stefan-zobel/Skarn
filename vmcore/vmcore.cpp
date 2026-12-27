@@ -1289,8 +1289,8 @@ VM_Resources execute(const std::vector<uint32_t>& bytecode,
         vm.const_array_pool_size = carr_pool.slots.size();
     }
 
-    // Translate the program if asked to. Only a root runs generated code, and only a program
-    // that states its functions' frame sizes can be translated. Patches entry points into `padded`.
+    // Prepare the program for translation if asked to. Only a root runs generated code, and only a program
+    // that states its functions' frame sizes can be translated. Patches `padded`.
     std::unique_ptr<vm_jit::JitCode> jit;
     const JitMode jit_mode = static_cast<JitMode>(vm_jit::g_mode.load(std::memory_order_relaxed));
     if (jit_mode != JitMode::Off && !task && fn_table)
@@ -1317,6 +1317,9 @@ JitStats jit_stats() {
     s.code_bytes   = vm_jit::g_code_bytes;
     s.translate_ns = vm_jit::g_translate_ns;
     s.entries      = vm_jit::g_entries;
+    s.functions    = vm_jit::g_functions;
+    s.checks       = vm_jit::g_checks;
+    s.removed      = vm_jit::g_removed;
     for (size_t o = 0; o < 256; ++o) s.exits[o] = vm_jit::g_exits[o];
     return s;
 }

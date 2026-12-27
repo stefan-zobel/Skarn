@@ -11265,14 +11265,23 @@ fn run() -> Result[(), String] {
     // "gone", so without the world's deadlock mark only ONE of them would ever say anything.
     check_str("deadlock_two_actors_both_report", cg_run_native(U +
         "enum Msg { Peer(Pid[Msg]), Work(Int) }\n"
-        "fn side(inbox: Inbox[Msg], boss: Pid[Int]) -> () {\n"
-        "  let peer = match inbox.receive() {\n"
-        "    Mail::Msg(Msg::Peer(p)) => p,\n"
-        "    _                       => panic(\"no peer\")\n"
-        "  }\n"
+        "fn fill(peer: Pid[Msg], boss: Pid[Int]) -> () {\n"
         "  send(boss, 1)\n"
         "  let mut i = 0\n"
         "  while i < 100 { send(peer, Msg::Work(i))\n i += 1 }\n"
+        "}\n"
+        // `second` introduces itself, so its address reaches `first` ahead of its work. Were the root
+        // to introduce the two, one could be sent work before it knew its peer.
+        "fn first(inbox: Inbox[Msg], boss: Pid[Int]) -> () {\n"
+        "  match inbox.receive() {\n"
+        "    Mail::Msg(Msg::Peer(p)) => fill(p, boss),\n"
+        "    _                       => panic(\"no peer\")\n"
+        "  }\n"
+        "}\n"
+        "fn second(inbox: Inbox[Msg], to: (Pid[Msg], Pid[Int])) -> () {\n"
+        "  let (peer, boss) = to\n"
+        "  send(peer, Msg::Peer(inbox.pid()))\n"
+        "  fill(peer, boss)\n"
         "}\n"
         "fn said(me: Inbox[Int]) -> String {\n"
         "  match me.receive() {\n"
@@ -11281,10 +11290,8 @@ fn run() -> Result[(), String] {
         "  }\n"
         "}\n"
         "let me: Inbox[Int] = mainInbox()\n"
-        "let a = spawnActorBounded(side, me.pid(), 1)\n"
-        "let b = spawnActorBounded(side, me.pid(), 1)\n"
-        "send(a, Msg::Peer(b))\n"
-        "send(b, Msg::Peer(a))\n"
+        "let a = spawnActorBounded(first, me.pid(), 1)\n"
+        "let _b = spawnActorBounded(second, (a, me.pid()), 1)\n"
         "match me.receive() { Mail::Msg(_) => {}, _ => println(\"?\") }\n"
         "match me.receive() { Mail::Msg(_) => {}, _ => println(\"?\") }\n"
         "println(\"${said(me)} ${said(me)}\")\n"),
@@ -14687,7 +14694,8 @@ int main(int argc, char** argv) {
     // parsed positionally, for the same reason as the inline flags.
     bool sroa_mode = false;
     // The baseline translator (Windows x64, macOS arm64): `--jit` / `--jit-stress` run every
-    // bytecode test and the whole differential through generated code. Scanned like the flags above.
+    // bytecode test and the whole differential through generated code. `--jit` translates at the
+    // first pass (JitMode::Eager): next to nothing here runs long enough to become hot. Scanned like the flags above.
     JitMode jit_mode = JitMode::Off;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -14695,7 +14703,7 @@ int main(int argc, char** argv) {
         if (a == "--no-inline") inline_mode = false;
         if (a == "--sroa")      sroa_mode = true;
         if (a == "--no-sroa")   sroa_mode = false;
-        if (a == "--jit")        jit_mode = JitMode::On;
+        if (a == "--jit")        jit_mode = JitMode::Eager;
         if (a == "--jit-stress") jit_mode = JitMode::Stress;
     }
     svc::set_inline_calls(inline_mode);
@@ -14708,7 +14716,7 @@ int main(int argc, char** argv) {
     std::cout << "[codegen inlining: " << (inline_mode ? "ON (shipping default)" : "off")
               << " | sroa: " << (sroa_mode ? "ON" : "off (shipping default)")
               << " | jit: " << (jit_mode == JitMode::Off ? "off (shipping default)"
-                                : jit_mode == JitMode::On ? "ON" : "STRESS") << "]\n";
+                                : jit_mode == JitMode::Eager ? "EAGER" : "STRESS") << "]\n";
     // A green run proves something only if generated code actually ran, so say how much did.
     struct JitTally {
         ~JitTally() {
