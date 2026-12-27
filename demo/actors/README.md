@@ -29,7 +29,8 @@ skarnvm demo/actors/wordcount.skn [file] [--counters=N] [--lines=N] [--batch=N] 
 | `--batch=N` | lines per message (default 250) |
 | `--capacity=N` | each counter's mailbox holds at most N messages (default: no limit) |
 
-On a six-core laptop, with 40 000 generated lines, counting sequentially takes about 545 ms. With actors:
+On a six-core laptop, with 40 000 generated lines and `--no-jit`, counting sequentially takes about 545 ms.
+With actors:
 
 | counters | 1 line per message | 25 lines | 250 lines |
 |---|---|---|---|
@@ -45,6 +46,11 @@ On a six-core laptop, with 40 000 generated lines, counting sequentially takes a
   twelve counters single lines no longer keep them busy. Batches of lines do, and scale to ~4.7×.
 - **One counter costs about 5 % more than no actor at all**: the copies, and a collector that has nothing
   to merge.
+
+**Without `--no-jit` the sequential count is about 1.8× as fast**, and the actors are as fast as before: only the
+main program is translated to machine code (see "Baseline translator" in
+[VirtualMachine.md](../../docs/VirtualMachine.md)), actors are interpreted. Four counters are then still about
+twice as fast as no actor at all, two are about level with it, and one is slower.
 
 **Back-pressure.** With one or two counters the reader sends faster than they count, and without a limit
 the rest of the text piles up in their mailboxes. `--capacity=N` starts the counters with
