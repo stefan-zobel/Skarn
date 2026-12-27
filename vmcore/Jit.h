@@ -36,7 +36,7 @@
 
 // =============================================================================
 // Jit.h -- a baseline translator to machine code: one fixed template per opcode.
-// EXPERIMENTAL, for Windows x64 and macOS arm64, off unless set_jit_mode() asks for it.
+// For Windows x64 and macOS arm64, off unless set_jit_mode() asks for it (skarnvm does).
 //
 // The templates are the same on both machines. They are written in the operations and the
 // register roles of JitOps.h, which X64Emitter.h and A64Emitter.h encode.
@@ -218,7 +218,7 @@ public:
     static std::unique_ptr<JitCode> build(std::vector<uint32_t>& padded, size_t program_size,
                                           uint8_t top_frame_size, VM& vm, VM_Resources& res,
                                           JitMode mode, InlineNatives natives) {
-        if (!SKARN_HAS_JIT || mode == JitMode::Off || !vm.fn_table) return nullptr;
+        if (!SKARN_HAS_JIT || mode == JitMode::Off) return nullptr;
         for (size_t f = 0; f < vm.fn_table_size; ++f)
             if (vm.fn_table[f].code_offset >= program_size) return nullptr;
         if (!CodeMemory::cpu_supported()) return nullptr;

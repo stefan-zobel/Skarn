@@ -1,8 +1,8 @@
 // mapbench.skn -- programs that live on maps, timed one by one: counting with Int and String
 // keys, lookups, sets, deletion, growth, iteration and a breadth-first search.
 //
-//   skarnvm demo/bench/mapbench.skn
-//   skarnvm --jit --jit-report demo/bench/mapbench.skn 1 int-count
+//   skarnvm --no-jit demo/bench/mapbench.skn
+//   skarnvm --jit-report demo/bench/mapbench.skn 1 int-count
 //
 // Each line reports the kernel, its checksum and its wall time. The checksums depend neither on
 // the options nor on the order a map is walked in. The first argument scales the work (default

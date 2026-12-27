@@ -1,8 +1,8 @@
-// jitbench.skn -- three Int kernels made only of the operations the experimental baseline
-// translator supports, so interpreted and translated runs can be compared.
+// jitbench.skn -- three Int kernels made only of operations the baseline translator
+// supports, so interpreted and translated runs can be compared.
 //
-//   skarnvm demo/bench/jitbench.skn
-//   skarnvm --jit --jit-report demo/bench/jitbench.skn
+//   skarnvm --no-jit demo/bench/jitbench.skn
+//   skarnvm --jit-report demo/bench/jitbench.skn
 //
 // Each line reports the kernel, its checksum and its wall time. The checksums must not depend on
 // the options. An optional argument scales the work (default 1).

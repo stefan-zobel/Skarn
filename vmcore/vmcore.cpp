@@ -1290,7 +1290,8 @@ VM_Resources execute(const std::vector<uint32_t>& bytecode,
     }
 
     // Prepare the program for translation if asked to. Only a root runs generated code, and only a program
-    // that states its functions' frame sizes can be translated. Patches `padded`.
+    // that states its functions' frame sizes can be translated -- an EMPTY table states that there are no
+    // functions, a script of top-level code alone. Patches `padded`.
     std::unique_ptr<vm_jit::JitCode> jit;
     const JitMode jit_mode = static_cast<JitMode>(vm_jit::g_mode.load(std::memory_order_relaxed));
     if (jit_mode != JitMode::Off && !task && fn_table)

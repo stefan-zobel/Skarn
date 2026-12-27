@@ -69,8 +69,8 @@ struct TaskEntry {
     Isolate*       isolate    = nullptr;   // this isolate's own record in it
 };
 
-// EXPERIMENTAL baseline translator to machine code (Jit.h), for Windows x64 and macOS
-// arm64 only and OFF by default. A process-wide switch, read once by each root execute(); tasks
+// Baseline translator to machine code (Jit.h), for Windows x64 and macOS arm64 only. OFF
+// until set_jit_mode() is called, which skarnvm does by default. A process-wide switch, read once by each root execute(); tasks
 // and actors always interpret.
 //   On     -- translate a function once it proves hot, and take an entry into it back if
 //             generated code keeps leaving again soon behind it.

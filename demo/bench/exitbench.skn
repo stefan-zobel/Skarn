@@ -1,13 +1,13 @@
 // exitbench.skn -- loops that a baseline translator could make SLOWER.
 //
-// Each kernel below lives on an operation `skarnvm --jit` has no template for, so
+// Each kernel below lives on an operation the translator has no template for, so
 // generated code must hand over to the interpreter every few instructions. Where
 // too little happens in between, the translator is expected to notice and to leave
 // the loop alone: `tight` and the first loop of `mixed`, whose second loop must
 // still be translated.
 //
-//   skarnvm demo/bench/exitbench.skn
-//   skarnvm --jit --jit-report demo/bench/exitbench.skn
+//   skarnvm --no-jit demo/bench/exitbench.skn
+//   skarnvm --jit-report demo/bench/exitbench.skn
 //
 // One line per kernel: a checksum, which must not depend on the mode, and the time.
 

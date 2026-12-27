@@ -1,13 +1,15 @@
-# run_jit_checks.py -- whole programs through the baseline translator (`--jit`), against the interpreter.
+# run_jit_checks.py -- whole programs through the baseline translator, against the interpreter.
 #
-# Runs every program below interpreted, with --jit, --jit-eager and --jit-stress, and demands
+# Runs every program below interpreted (--no-jit), as the driver runs it by default, with --jit-eager and
+# with --jit-stress, and demands
 #   1. the same results: the benchmarks' checksums, the raytracer's pinned image CRC, the self-tests of
 #      aes256. Timings are not compared;
 #   2. that generated code really ran: --jit-report must count entries into it. Otherwise a translator that
-#      quietly refuses every program would pass;
-#   3. the two decisions --jit makes: a short script is not translated at all, and in exitbench.skn the
+#      quietly refuses every program would pass. With --no-jit it must count none, or the translator
+#      would be compared with itself;
+#   3. the two decisions the default makes: a short script is not translated at all, and in exitbench.skn the
 #      loops not worth translating are found.
-# Then it prints how much faster --jit was, from interleaved rounds. That table decides nothing: a shared
+# Then it prints how much faster the default was, from interleaved rounds. That table decides nothing: a shared
 # machine, a CI runner above all, is too noisy for a limit.
 #
 # Where the driver has no translator (anything but Windows x64 and macOS arm64) that is an error.
@@ -61,6 +63,7 @@ PROGRAMS = [
     ("demo/raytracer/main.skn", ["--preview", "--quiet"], raytracer),
     ("demo/aes256.skn", [], aes),
 ]
+OFF, DEFAULT = "--no-jit", "default"  # DEFAULT passes no switch: what a user gets
 SHORT = "let words = toVec(collect(split(\"a short script\", \" \")))\nprintln(len(words))\n"
 
 
@@ -74,12 +77,12 @@ def main():
 
     failures = []
     translated = {}  # program -> instructions translated, as --jit-report prints it
-    times = {}  # kernel -> {"off": [ns], "--jit": [ns]}
+    times = {}  # kernel -> {OFF: [ns], DEFAULT: [ns]}
 
     with tempfile.TemporaryDirectory() as scratch:  # the raytracer writes its picture here
         def run(program, args, read, mode):
             """The program's results, or None after reporting why there are none."""
-            flags = [] if mode == "off" else [mode, "--jit-report"]
+            flags = ([] if mode == DEFAULT else [mode]) + ["--jit-report"]
             r = run_driver(exe, flags + [root / program] + args, cwd=scratch, timeout=opts.timeout)
             what = "{} ({})".format(program, mode)
             got = read(r.out) if r.code == 0 else None
@@ -89,16 +92,20 @@ def main():
                 say("\n".join((r.err.strip() or r.out.strip()).splitlines()[-12:]))
                 return None
             entered = ENTRIES.search(r.err)
-            if mode != "off" and (not entered or int(entered.group(1)) == 0):
+            if mode == OFF and (not entered or int(entered.group(1)) != 0):
+                failures.append(what)
+                say(red("FAIL  {}: generated code was entered, or there is no report".format(what)))
+                return None
+            if mode != OFF and (not entered or int(entered.group(1)) == 0):
                 failures.append(what)
                 say(red("FAIL  {}: generated code was never entered".format(what)))
                 return None
             removed = REMOVED.search(r.err)
-            if mode == "--jit" and "exitbench" in program and (not removed or int(removed.group(1)) == 0):
+            if mode == DEFAULT and "exitbench" in program and (not removed or int(removed.group(1)) == 0):
                 failures.append(what)
                 say(red("FAIL  {}: no entry was taken back".format(what)))
                 return None
-            if mode == "--jit" and TRANSLATED.search(r.err):
+            if mode == DEFAULT and TRANSLATED.search(r.err):
                 translated[program] = TRANSLATED.search(r.err).group(1)
             return got
 
@@ -118,7 +125,7 @@ def main():
 
         for program, args, read in PROGRAMS:
             want, ok = None, True
-            for mode in ["off", "--jit"] * max(1, opts.rounds) + ["--jit-eager", "--jit-stress"]:
+            for mode in [OFF, DEFAULT] * max(1, opts.rounds) + ["--jit-eager", "--jit-stress"]:
                 got = run(program, args, read, mode)
                 if got is None:
                     ok = False
@@ -131,18 +138,18 @@ def main():
                     say(red("FAIL  {} ({}): {} instead of {}".format(program, mode, results, want)))
                     ok = False
                     break
-                if mode in ("off", "--jit"):
+                if mode in (OFF, DEFAULT):
                     for kernel, ns in walls.items():
-                        times.setdefault(kernel, {"off": [], "--jit": []})[mode].append(ns)
+                        times.setdefault(kernel, {OFF: [], DEFAULT: []})[mode].append(ns)
             if ok:
                 say(green("PASS") + "  {}  (translated: {})".format(program, translated.get(program, "?")))
 
     say()
     say("{:<14} {:>10} {:>10} {:>8}   (medians of {} rounds, for information)".format(
-        "kernel", "off ms", "--jit ms", "gain", max(1, opts.rounds)))
+        "kernel", "no-jit ms", "jit ms", "gain", max(1, opts.rounds)))
     for kernel, t in times.items():
-        if t["off"] and t["--jit"]:
-            off, jit = statistics.median(t["off"]) / 1e6, statistics.median(t["--jit"]) / 1e6
+        if t[OFF] and t[DEFAULT]:
+            off, jit = statistics.median(t[OFF]) / 1e6, statistics.median(t[DEFAULT]) / 1e6
             say("{:<14} {:>10.1f} {:>10.1f} {:>7.2f}x".format(kernel, off, jit, off / jit if jit else 0.0))
 
     say()

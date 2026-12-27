@@ -713,8 +713,9 @@ indeterminate if the two were inlined together.
 
 ## Baseline translator
 
-`skarnvm --jit` translates the functions of a program that run often to machine code. It is experimental, off
-by default, and exists for Windows x64 and macOS arm64. `--jit-report` prints a tally to standard error. Two more
+On Windows x64 and macOS arm64 `skarnvm` translates the functions of a program that run often to machine code.
+`--no-jit` switches that off, so a suspicious result can be compared with the interpreter's. `--jit-report`
+prints a tally to standard error. `execute()` itself only interprets unless `set_jit_mode()` was called. Two
 modes are for testing: `--jit-eager` translates a function at its first call, `--jit-stress` also returns to the
 interpreter after every instruction.
 

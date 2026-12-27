@@ -254,8 +254,9 @@ void print_usage() {
                  "               FIELD, so the object is never built. Codegen-only (same values),\n"
                  "               OFF by default, and dependent on inlining. --sroa-max-fields N\n"
                  "               caps the field count it will dissolve; 0 dissolves nothing\n"
-                 "  --jit        EXPERIMENTAL, Windows x64 and macOS arm64 only: translate functions that\n"
-                 "               run often to machine code. Also valid with --run-bytecode.\n"
+                 "  --no-jit     only interpret. On Windows x64 and macOS arm64 functions that run\n"
+                 "               often are otherwise translated to machine code (--jit, the default),\n"
+                 "               with the same results. Also valid with --run-bytecode.\n"
                  "               --jit-report prints a tally to standard error. For testing:\n"
                  "               --jit-eager translates a function at its first call, --jit-stress\n"
                  "               also returns to the interpreter after every instruction (slow)\n";
@@ -381,6 +382,9 @@ int main(int argc, char** argv) {
     int  sroa_max_fields = svc::sroa_max_fields();   // --sroa-max-fields N (0 = the null control)
     bool sroa_given  = false;   // for the --run-bytecode check
     bool jit_report  = false;   // --jit-report: translation tally to stderr after the run
+    // The driver translates hot functions unless told not to; execute() itself defaults to
+    // interpreting, so a test or an embedder chooses. No effect where there is no translator.
+    set_jit_mode(JitMode::On);
     std::vector<std::string> script_args;   // positional args AFTER the script path -> args()
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -454,6 +458,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             set_jit_mode(arg == "--jit" ? JitMode::On : arg == "--jit-eager" ? JitMode::Eager : JitMode::Stress);
+        } else if (arg == "--no-jit") {
+            set_jit_mode(JitMode::Off);   // accepted on every platform
         } else if (arg == "--jit-report") {
             jit_report = true;
         } else if (arg == "--sroa-report") {

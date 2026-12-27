@@ -14715,7 +14715,7 @@ int main(int argc, char** argv) {
     set_jit_mode(jit_mode);
     std::cout << "[codegen inlining: " << (inline_mode ? "ON (shipping default)" : "off")
               << " | sroa: " << (sroa_mode ? "ON" : "off (shipping default)")
-              << " | jit: " << (jit_mode == JitMode::Off ? "off (shipping default)"
+              << " | jit: " << (jit_mode == JitMode::Off ? "off"
                                 : jit_mode == JitMode::Eager ? "EAGER" : "STRESS") << "]\n";
     // A green run proves something only if generated code actually ran, so say how much did.
     struct JitTally {

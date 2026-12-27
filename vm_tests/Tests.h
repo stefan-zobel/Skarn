@@ -12082,13 +12082,16 @@ inline void test_jit_hot() {
     std::cout << "=== jit_hot ===\n";
     const bool here = SKARN_HAS_JIT != 0;
     JitCounts  c;
+    for (const bool has_fn : { true, false })          // a script without any function is translated too
     for (const int64_t passes : { 20, 5000 }) {        // one loop, entered in the middle of its run
         Assembler as;
-        as.declare_fn("unused", 1, 0);
+        if (has_fn) as.declare_fn("unused", 1, 0);
         jit_good_loop(as, "top", 0, 1, passes);
         as.J(OpCode::HALT);
-        as.label("unused");
-        as.J(OpCode::RET);
+        if (has_fn) {
+            as.label("unused");
+            as.J(OpCode::RET);
+        }
         JitRun r;
         check(jit_lazy(as, 8, c, {}, &r));
         check(r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(4 * (passes * (passes - 1) / 2))));

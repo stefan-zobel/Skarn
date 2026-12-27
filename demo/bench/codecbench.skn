@@ -2,8 +2,8 @@
 // MurmurHash3, hex, binary integers, RESP and a regular expression. They live on Bytes and
 // Strings, unlike the numeric kernels of jitbench.skn.
 //
-//   skarnvm demo/bench/codecbench.skn
-//   skarnvm --jit --jit-report demo/bench/codecbench.skn 1 json-parse
+//   skarnvm --no-jit demo/bench/codecbench.skn
+//   skarnvm --jit-report demo/bench/codecbench.skn 1 json-parse
 //
 // Each line reports the kernel, its checksum and its wall time. The checksums must not depend on
 // the options. The first argument scales the work (default 1), the second runs one kernel only.

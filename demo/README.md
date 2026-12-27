@@ -63,5 +63,5 @@ the cost per iteration, call or element. `bench/bench.py` runs the same workload
 integers, RESP and a regular expression.
 `bench/mapbench.skn` times programs that live on maps: counting, lookups, sets, deletion, growth, iteration
 and a breadth-first search.
-`bench/exitbench.skn` times loops that leave translated code (`--jit`) every few instructions. The timings
-depend on the machine; a run takes several seconds.
+`bench/exitbench.skn` times loops that leave translated code every few instructions. The timings
+depend on the machine; a run takes several seconds. With `--no-jit` they are those of the interpreter alone.
