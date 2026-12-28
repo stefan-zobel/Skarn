@@ -114,29 +114,27 @@ map_probe(const Value* s, uint32_t cap, Value key, uint32_t h) noexcept {
     }
 }
 
-// rd = map[key] or Nil on miss. Non-allocating. Caller has validated the key.
-[[nodiscard]] SKARN_FORCEINLINE inline Value map_get(GcObject* map_obj, Value key) noexcept {
+// The live pair holding `key` ([0] = key, [1] = value), or nullptr if the key is absent. Every
+// lookup goes through here and searches ONCE: a live slot returned by map_probe already holds an
+// equal key, so nothing is compared again. Non-allocating; caller has validated the key. The
+// pointer goes into the backing, so it is good only until the next allocation or map_set.
+[[nodiscard]] SKARN_FORCEINLINE inline Value* map_find(GcObject* map_obj, Value key) noexcept {
     GcObject*      backing = GcObject::from_slots(map_obj->slots()[MAP_SLOT_BACKING].asPtr());
     const uint32_t cap     = backing->slot_count() / 2;
-    const Value*   s       = backing->slots();
-    const uint32_t i       = map_probe(s, cap, key, map_key_hash(key));
-    const Value    k       = s[2 * i];
-    if (!k.isUndefined() && !k.isTombstone() && map_key_eq(k, key))
-        return s[2 * i + 1];
-    return Value::fromNil();
+    Value* const   pair    = backing->slots() + 2 * map_probe(backing->slots(), cap, key, map_key_hash(key));
+    return pair->isUndefined() || pair->isTombstone() ? nullptr : pair;
 }
 
-// True iff `key` is present (the probe lands on a live, equal key). Non-allocating,
-// caller has validated the key. This is map_get's probe returning presence instead of
-// the value -- it distinguishes an absent key from one mapped to Nil (which map_get
+// rd = map[key] or Nil on miss. Non-allocating. Caller has validated the key.
+[[nodiscard]] SKARN_FORCEINLINE inline Value map_get(GcObject* map_obj, Value key) noexcept {
+    const Value* const pair = map_find(map_obj, key);
+    return pair ? pair[1] : Value::fromNil();
+}
+
+// True iff `key` is present. Non-allocating, caller has validated the key. It distinguishes an absent key from one mapped to Nil (which map_get
 // cannot: a miss and `m[k] = nil` both read Nil).
 [[nodiscard]] SKARN_FORCEINLINE inline bool map_has(GcObject* map_obj, Value key) noexcept {
-    GcObject*      backing = GcObject::from_slots(map_obj->slots()[MAP_SLOT_BACKING].asPtr());
-    const uint32_t cap     = backing->slot_count() / 2;
-    const Value*   s       = backing->slots();
-    const uint32_t i       = map_probe(s, cap, key, map_key_hash(key));
-    const Value    k       = s[2 * i];
-    return !k.isUndefined() && !k.isTombstone() && map_key_eq(k, key);
+    return map_find(map_obj, key) != nullptr;
 }
 
 // Delete `key` if present: tombstone its slot and decrement the live count. Returns
@@ -151,15 +149,10 @@ map_probe(const Value* s, uint32_t cap, Value key, uint32_t h) noexcept {
 //     next insert that finds the table full does (map_rehash_cap).
 [[nodiscard]] SKARN_FORCEINLINE inline bool
 map_delete(GcObject* map_obj, Value key) noexcept {
-    GcObject*      backing = GcObject::from_slots(map_obj->slots()[MAP_SLOT_BACKING].asPtr());
-    const uint32_t cap     = backing->slot_count() / 2;
-    Value*         s       = backing->slots();
-    const uint32_t i       = map_probe(s, cap, key, map_key_hash(key));
-    const Value    k       = s[2 * i];
-    if (k.isUndefined() || k.isTombstone() || !map_key_eq(k, key))
-        return false;                                  // absent -> no-op
-    s[2 * i]     = Value::tombstone();                 // key slot -> tombstone (keep the chain)
-    s[2 * i + 1] = Value::fromNil();                   // drop the value (unpin from GC)
+    Value* const pair = map_find(map_obj, key);
+    if (!pair) return false;                           // absent -> no-op
+    pair[0] = Value::tombstone();                      // key slot -> tombstone (keep the chain)
+    pair[1] = Value::fromNil();                        // drop the value (unpin from GC)
     map_obj->slots()[MAP_SLOT_COUNT] = Value::fromSigned48(
         map_obj->slots()[MAP_SLOT_COUNT].asSigned48() - 1);   // count-- ; used unchanged
     return true;
@@ -233,50 +226,47 @@ SKARN_NOINLINE inline void map_grow(Context* ctx, Value* map_slot) SKARN_ALLOC_N
     hdr->slots()[MAP_SLOT_USED]    = hdr->slots()[MAP_SLOT_COUNT];      // tombstones dropped
 }
 
+// map[key] = val unless the map must grow first: then nothing is changed and the answer is false.
+// Non-allocating; caller has validated the key.
+[[nodiscard]] SKARN_FORCEINLINE inline bool map_try_set(GcObject* map_obj, Value key, Value val) noexcept {
+    Value* const   hdr     = map_obj->slots();
+    GcObject*      backing = GcObject::from_slots(hdr[MAP_SLOT_BACKING].asPtr());
+    const uint32_t cap     = backing->slot_count() / 2;
+    Value* const   pair    = backing->slots() + 2 * map_probe(backing->slots(), cap, key, map_key_hash(key));
+    const bool     empty   = pair->isUndefined();
+    if (empty || pair->isTombstone()) {              // a new key
+        // The table (live + tombstones) must not become too full. An update never gets here,
+        // so repeated updates of one key near the load-factor boundary do not grow the map.
+        const int64_t used = hdr[MAP_SLOT_USED].asSigned48();
+        if (static_cast<uint32_t>(used) + 1u > (cap * 7u) / 10u) return false;   // load factor 0.70
+        pair[0] = key;
+        hdr[MAP_SLOT_COUNT] = Value::fromSigned48(hdr[MAP_SLOT_COUNT].asSigned48() + 1);
+        if (empty) hdr[MAP_SLOT_USED] = Value::fromSigned48(used + 1);           // a reused tombstone counted already
+    }
+    pair[1] = val;
+    return true;
+}
+
 // map[key] = *val_slot. `map_slot` / `key_slot` / `val_slot` are register slots so
 // the map, key and value all survive a collection triggered by a grow. Caller has
-// validated the key. Allocates only on the grow path.
+// validated the key. Allocates only on the grow path: into a larger table, or into one of the
+// same size or smaller when most of it is tombstones (map_rehash_cap).
 inline void map_set(Context* ctx, Value* map_slot, Value* key_slot, Value* val_slot) noexcept {
-    GcObject* hdr     = GcObject::from_slots(map_slot->asPtr());
-    GcObject* backing = GcObject::from_slots(hdr->slots()[MAP_SLOT_BACKING].asPtr());
-    uint32_t  cap     = backing->slot_count() / 2;
-    Value*    s       = backing->slots();
+    if (map_try_set(GcObject::from_slots(map_slot->asPtr()), *key_slot, *val_slot)) return;
+    map_grow(ctx, map_slot);                         // may collect: all three are read again below
+    [[maybe_unused]] const bool done =
+        map_try_set(GcObject::from_slots(map_slot->asPtr()), *key_slot, *val_slot);
+    assert(done && "a map that has just grown has room for one more key");
+}
 
-    Value    key = *key_slot;
-    uint32_t h   = map_key_hash(key);
-    uint32_t i   = map_probe(s, cap, key, h);
-    Value    existing = s[2 * i];
-    if (!existing.isUndefined() && !existing.isTombstone()) {
-        s[2 * i + 1] = *val_slot;                // key present -> in-place update
-        return;
-    }
-
-    // New insertion. Rehash if the table (live + tombstones) would be too full --
-    // into a larger table, or into one of the same size or smaller when most of it
-    // is tombstones (map_rehash_cap). The early-return for an update above is what
-    // keeps repeated updates of the same key from triggering unbounded growth near
-    // the load-factor boundary.
-    const uint32_t used = static_cast<uint32_t>(hdr->slots()[MAP_SLOT_USED].asSigned48());
-    if (used + 1u > (cap * 7u) / 10u) {          // load factor 0.70
-        map_grow(ctx, map_slot);                 // allocates; re-fetch everything below
-        hdr      = GcObject::from_slots(map_slot->asPtr());
-        backing  = GcObject::from_slots(hdr->slots()[MAP_SLOT_BACKING].asPtr());
-        cap      = backing->slot_count() / 2;
-        s        = backing->slots();
-        key      = *key_slot;                    // re-read (a heap-string key may have moved)
-        h        = map_key_hash(key);
-        i        = map_probe(s, cap, key, h);    // fresh table -> a terminating empty slot
-        existing = s[2 * i];
-    }
-
-    const bool was_empty = existing.isUndefined();
-    s[2 * i]     = key;
-    s[2 * i + 1] = *val_slot;
-    hdr->slots()[MAP_SLOT_COUNT] = Value::fromSigned48(
-        hdr->slots()[MAP_SLOT_COUNT].asSigned48() + 1);
-    if (was_empty)                               // tombstone reuse leaves `used` unchanged
-        hdr->slots()[MAP_SLOT_USED] = Value::fromSigned48(
-            hdr->slots()[MAP_SLOT_USED].asSigned48() + 1);
+// The first live pair index >= `from`, or -1 when there is none. Non-allocating.
+[[nodiscard]] SKARN_FORCEINLINE inline int64_t map_next(GcObject* map_obj, int64_t from) noexcept {
+    GcObject*     backing = GcObject::from_slots(map_obj->slots()[MAP_SLOT_BACKING].asPtr());
+    const int64_t cap     = static_cast<int64_t>(backing->slot_count() / 2);
+    const Value*  s       = backing->slots();
+    for (int64_t p = from < 0 ? 0 : from; p < cap; ++p)
+        if (!s[2 * p].isUndefined() && !s[2 * p].isTombstone()) return p;
+    return -1;
 }
 
 // See the matching assert in op_vec.h for why this is checked rather than assumed.

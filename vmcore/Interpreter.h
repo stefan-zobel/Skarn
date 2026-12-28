@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cassert>
+#include <cstdio>           // snprintf -- the unavailable-native message, built on the cold fault path
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -29,6 +30,7 @@
 #include "opcodes/op_vec.h"      // vec_new/vec_push/vec_pop, VEC_SLOT_*
 #include "opcodes/op_bytes.h"    // bytes_new_cap/bytes_push/bytes_pop/bytes_from_str/bytes_to_string, BYTES_SLOT_*
 #include "TypeUniverse.h"        // BuiltinTid, BUILTIN_COUNT, TRAIT_METHOD_NONE (trait dispatch)
+#include "Jit.h"                 // the optional baseline translator run_switch_loop_jit enters
 
 // C4714: "function marked as __forceinline not inlined". MSVC will not inline a
 // SKARN_FORCEINLINE helper into a function that contains a `__try`, so every
@@ -635,8 +637,8 @@ static bool value_deep_eq(Value a0, Value b0, Context* ctx) {
         case GcObject::KIND_MAP: {
             // ORDER-INDEPENDENT: equal iff same live count AND every (k, v) of a has k
             // present in b with a deeply-equal value. Keys are Hashable (immediate/String),
-            // so map_has/map_get compare keys by the correct rule (bits / content); the
-            // value pairs are queued for the deep compare. map_get/map_has are non-allocating.
+            // so map_find compares keys by the correct rule (bits / content); the
+            // value pairs are queued for the deep compare. map_find is non-allocating.
             GcObject* ha = const_cast<GcObject*>(oa);
             GcObject* hb = const_cast<GcObject*>(ob);
             if (ha->slots()[MAP_SLOT_COUNT].asSigned48() != hb->slots()[MAP_SLOT_COUNT].asSigned48())
@@ -647,8 +649,9 @@ static bool value_deep_eq(Value a0, Value b0, Context* ctx) {
             for (uint32_t i = 0; i + 1 < ns; i += 2) {
                 const Value k = kv[i];
                 if (k.isUndefined() || k.isTombstone()) continue;
-                if (!map_has(hb, k)) return false;               // key absent in b
-                work.emplace_back(kv[i + 1], map_get(hb, k));    // values -> deep compare
+                const Value* const other = map_find(hb, k);
+                if (!other) return false;                        // key absent in b
+                work.emplace_back(kv[i + 1], other[1]);          // values -> deep compare
             }
             break;
         }
@@ -670,6 +673,8 @@ static bool value_deep_eq(Value a0, Value b0, Context* ctx) {
 // outgoing-arg window). 512 is 2x headroom. NOTE: this rests on the 8-bit index ceiling
 // (the r8 layout is unused); revisit if a wider window index is ever added.
 static constexpr int VM_REG_MARGIN = 512;
+static_assert(vm_jit::JitCode::WINDOW_MARGIN == VM_REG_MARGIN,
+              "generated calls must leave the same margin as interpreted ones");
 
 // Grow the register and/or return stacks so the callee frame about to be pushed at a
 // non-tail CALL fits. Called from run_switch ONLY when growth is enabled
@@ -728,10 +733,17 @@ static void raise_access_violation(const Context* ctx, uintptr_t fault_addr, boo
 // Reads its initial state from ctx (set up by execute()), leaves results in the
 // register stack (which the caller inspects through VM_Resources), and returns on
 // HALT. SEH faults are translated to std::runtime_error by run_switch's __except.
-// The dispatch loop proper. Deliberately SEH-FREE and deliberately __declspec(noinline):
-// the noinline is LOAD-BEARING, because with LTCG the compiler would otherwise inline this
-// back into run_switch's __try scope and reinstate exactly the cost the split removes.
-SKARN_NOINLINE static void run_switch_loop(Context* ctx) {
+// The body of the dispatch loop, SEH-FREE. It is only ever compiled into the functions
+// run_switch_loop and run_switch_loop_jit below; call those.
+//
+// `Jit` selects the variant that may enter generated code (Jit.h). It is a template so that the
+// ordinary interpreter contains nothing of it at all.
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4102)           // the ordinary loop has no jump to execute_raw
+#endif
+template <bool Jit>
+SKARN_FORCEINLINE static inline void run_switch_body(Context* ctx) {
     const uint8_t* ip     = ctx->ip;
     // The bytecode base (instruction 0). CALL_INDIRECT jumps to an ABSOLUTE
     // code position (code_base + 4 * code_offset) recovered from the function table,
@@ -829,8 +841,11 @@ SKARN_NOINLINE static void run_switch_loop(Context* ctx) {
     // readable diff instead of a 1300-line reindent.
     {
         for (;;) {
-            const uint32_t    raw   = *reinterpret_cast<const uint32_t*>(ip);
-            const Instruction instr = Instruction::from_raw(raw);
+            // Only an exit from generated code assigns these again, and only if Jit: it jumps to
+            // execute_raw with an instruction's original word, so that neither loop pays for it.
+            uint32_t    raw   = *reinterpret_cast<const uint32_t*>(ip);
+            Instruction instr = Instruction::from_raw(raw);
+        execute_raw:
 
 #ifdef VM_COUNT_OPS
             ++vm_prof::op_counts[raw & 0xFFu];
@@ -1869,9 +1884,10 @@ SKARN_NOINLINE static void run_switch_loop(Context* ctx) {
                 const Value key = window[instr.r6.rb];
                 if (!map_key_valid(key)) [[unlikely]]
                     { SYNC_TO_CTX(); raise_located(ctx, "invalid map key type"); }
-                if (!map_has(map_obj, key)) [[unlikely]]
+                const Value* const pair = map_find(map_obj, key);
+                if (!pair) [[unlikely]]
                     { SYNC_TO_CTX(); raise_located(ctx, "map key not found"); }
-                window[instr.r6.rd] = map_get(map_obj, key);   // present; no allocation
+                window[instr.r6.rd] = pair[1];
                 ip += 4; continue;
             }
             case OpCode::MAP_SET: {
@@ -1930,18 +1946,7 @@ SKARN_NOINLINE static void run_switch_loop(Context* ctx) {
                 // No allocation -> not a safepoint. Mirrors switch_map_collect's walk (one entry).
                 const Value map_val = window[instr.r6.ra];
                 REQUIRE_KIND(map_obj, map_val, GcObject::KIND_MAP, "map iteration on a non-map value");
-                GcObject*      backing = GcObject::from_slots(map_obj->slots()[MAP_SLOT_BACKING].asPtr());
-                const int64_t  cap     = static_cast<int64_t>(backing->slot_count() / 2);
-                const Value*   b       = backing->slots();
-                int64_t        p       = window[instr.r6.rb].asSigned48();
-                if (p < 0) p = 0;
-                int64_t result = -1;
-                for (; p < cap; ++p) {
-                    const Value key = b[2 * p];
-                    if (key.isUndefined() || key.isTombstone()) continue;
-                    result = p; break;
-                }
-                window[instr.r6.rd] = Value::fromSigned48(result);
+                window[instr.r6.rd] = Value::fromSigned48(map_next(map_obj, window[instr.r6.rb].asSigned48()));
                 ip += 4; continue;
             }
             case OpCode::MAP_KEY_AT: {
@@ -2098,10 +2103,24 @@ SKARN_NOINLINE static void run_switch_loop(Context* ctx) {
                 // operand register holds a NativeId INDEX into VM::native_table, which the
                 // driver / test supplies via execute()'s native_table parameter.
                 // See "Native functions" in docs/VirtualMachine.md and NativeRegistry.h.
-                assert(ctx->vm->native_table && "CALL_NATIVE requires a native_table");
                 const int64_t id = callee.asSigned48();
-                assert(id >= 0 && static_cast<size_t>(id) < ctx->vm->native_table_size
-                       && "CALL_NATIVE native id out of range");
+                // The call must find a CALLABLE entry, and three things can deny it: no table at all
+                // (a caller that supplied none), an id outside the table, or a null entry (a table
+                // that withholds this native). All three were asserts, so Release jumped through a
+                // null or wild pointer instead of reporting anything -- and an ordinary program
+                // reaches this, since std's string handling lowers to CALL_NATIVE. One combined test
+                // on the hot path; which of the three it was is decided in the cold block.
+                if (!ctx->vm->native_table
+                    || id < 0 || static_cast<size_t>(id) >= ctx->vm->native_table_size
+                    || !ctx->vm->native_table[static_cast<size_t>(id)]) [[unlikely]] {
+                    char msg[96];
+                    std::snprintf(msg, sizeof msg,
+                                  ctx->vm->native_table
+                                      ? "native %lld is not available"
+                                      : "native %lld was called, but no native table was supplied",
+                                  static_cast<long long>(id));
+                    SYNC_TO_CTX(); raise_located(ctx, msg);
+                }
                 const NativeFunc func = ctx->vm->native_table[static_cast<size_t>(id)];
                 SYNC_TO_CTX();                           // native may allocate / collect
                 window[instr.r6.rd] = func(&window[instr.r6.rb], nargs, ctx);
@@ -2116,6 +2135,31 @@ SKARN_NOINLINE static void run_switch_loop(Context* ctx) {
             }
 
             default:
+                if constexpr (Jit) {
+                    if ((raw & 0xFFu) == vm_jit::JIT_ENTRY_OPCODE) {
+                        // A patched entry point: run generated code until it hands an instruction
+                        // back, then execute that one's ORIGINAL word. Generated code relies on the
+                        // static frame size, so enter only where it is the actual one.
+                        vm_jit::JitCode& jit = *ctx->vm->jit;
+                        uint32_t         at  = static_cast<uint32_t>((ip - code_base) >> 2);
+                        if (jit.frame_of[at] == cfs) [[likely]] {
+                            const ptrdiff_t depth = rsp - ctx->ret_stack_base;
+                            jit.state.window = window;
+                            jit.state.rsp    = rsp;
+                            jit.state.depth  = static_cast<uint64_t>(depth);
+                            at     = jit.run(at);
+                            window = jit.state.window;
+                            rsp    = jit.state.rsp;
+                            fsp    = jit.state.frame_size_base + jit.state.depth;
+                            csp    = jit.state.closure_base + jit.state.depth;
+                            cfs    = jit.frame_of[at];
+                            ip     = code_base + (static_cast<size_t>(at) << 2);
+                        }
+                        raw   = jit.original[at];
+                        instr = Instruction::from_raw(raw);
+                        goto execute_raw;
+                    }
+                }
                 // ILLEGAL -- raise SEH so run_switch's __except translates it, mirroring
                 // op_illegal. RaiseException does not return for this code.
                 ctx->ip = ip;
@@ -2130,6 +2174,35 @@ SKARN_NOINLINE static void run_switch_loop(Context* ctx) {
     #undef CHECK_KIND
     #undef GROW_CHECK
 }
+#ifdef _MSC_VER
+#  pragma warning(pop)
+#endif
+
+// The two dispatch functions. Deliberately noinline, and that is LOAD-BEARING: with LTCG the
+// compiler would otherwise inline the loop back into run_switch's __try scope, which makes every
+// instruction slower.
+//
+// The ordinary loop also gets a fixed place in the image. The compiler aligns functions to 16
+// bytes only, and the same instructions run 15 to 28 % slower when the loop starts 16, 32 or 48
+// bytes into a 64-byte line, so unrelated edits elsewhere could change the interpreter's speed.
+// The linker sorts `.text$<name>` contributions by name, hence `.text$a` puts the loop at the
+// start of the code section, which is page-aligned. The JIT's loop needs the same and only one
+// function can come first, so it has a section of its own.
+#ifdef _MSC_VER
+#  define SKARN_LOOP_SEGMENT(name) __declspec(code_seg(name))
+#else
+#  define SKARN_LOOP_SEGMENT(name)
+#endif
+SKARN_NOINLINE static SKARN_LOOP_SEGMENT(".text$a") void run_switch_loop(Context* ctx) {
+    run_switch_body<false>(ctx);
+}
+
+#if SKARN_HAS_JIT
+SKARN_NOINLINE static SKARN_LOOP_SEGMENT(".jitloop") void run_switch_loop_jit(Context* ctx) {
+    run_switch_body<true>(ctx);
+}
+#endif
+#undef SKARN_LOOP_SEGMENT
 
 // The SEH frame, and nothing else. It exists as a SEPARATE function from the dispatch
 // loop because a `__try` forces every value that lives across the region to be
@@ -2156,7 +2229,8 @@ static void run_switch(Context* ctx) {
     uintptr_t seh_fault_addr = 0;   // ACCESS_VIOLATION only: ExceptionInformation[1]
     bool      seh_fault_write = false;
     __try {
-        run_switch_loop(ctx);
+        if (ctx->vm && ctx->vm->jit) run_switch_loop_jit(ctx);
+        else                         run_switch_loop(ctx);
     }
     __except (
         seh_code = GetExceptionCode(),
@@ -2225,17 +2299,24 @@ static void run_switch(Context* ctx) {
 // Heap::add_root(&local) pairing in vmcore.cpp unbalanced, so the root list can point at
 // a dead frame. Today's drivers propagate the fault straight out and drop the Heap, so it
 // does not bite -- but a REPL, or anything that reuses a Heap across runs, must not.
+static void run_either_loop(Context* ctx) {
+#if SKARN_HAS_JIT
+    if (ctx->vm && ctx->vm->jit) { run_switch_loop_jit(ctx); return; }
+#endif
+    run_switch_loop(ctx);
+}
+
 SKARN_NOINLINE
 static void run_switch(Context* ctx) {
     if (!vm_signals::ensure_installed()) {   // opt-out / sanitizer build: no frame at all
-        run_switch_loop(ctx);
+        run_either_loop(ctx);
         return;
     }
     vm_signals::Landing land;
 
     if (sigsetjmp(land.jb, /*savemask=*/1) == 0) {
         vm_signals::Arm arm(land);
-        run_switch_loop(ctx);
+        run_either_loop(ctx);
         return;                              // normal HALT path; arm's destructor retracts
     }
 

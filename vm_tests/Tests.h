@@ -6,11 +6,15 @@
 #include <stdexcept>
 #include <format>
 #include <cmath>
+#include <functional>
+#include <limits>
+#include <random>
 #include <filesystem>   // temp-dir round-trip for test_native_dirops (listDir / mkdir)
 #include <fstream>      // std::ofstream -- seed the temp dir in test_native_dirops
 #include <thread>       // the concurrency probes: several execute() instances at once
 #include <atomic>       // ditto -- the ThreadSlotTable unit test's cross-thread flags
 #include <chrono>       // test_rooted_pool_release times one pool release
+#include <set>
 #include <optional>     // ... and holds the pool in an optional so reset() is the destructor
 #include "Assembler.h"
 #include "Disassembler.h"
@@ -29,6 +33,9 @@
 #include "Natives.h"        // build_native_table() -- the real native registry
 #include "ThreadSlotTable.h"// the per-thread fault rendezvous -> test_thread_slot_table
 #include "ValueCodec.h"     // value graph <-> byte buffer -> test_value_codec_*
+#include "X64Emitter.h"     // the translator's two encoders -> test_jit_emitter*
+#include "A64Emitter.h"
+#include "Jit.h"            // vm_jit::g_code_capacity -> test_jit_code_memory
 
 // =============================================================================
 // Minimal test harness -- lets the suite FAIL THE BUILD (non-zero exit code).
@@ -484,6 +491,76 @@ inline void test_call_native_high_registers() {
         check(result == 12 && regs[1].asSigned48() == 111 && regs[8].asSigned48() == 222);
     }
     catch (const std::exception& e) { record_fail(e.what()); }
+}
+
+// =============================================================================
+// test_native_unavailable -- a CALL_NATIVE that finds no callable entry must be a
+// LOCATED fault, not a jump through a null or wild pointer.
+//
+// Three ways to deny the call, all of them reachable:
+//   1. no native_table at all -- what a caller that supplied none gets. This one
+//      stopped being exotic when std's string handling began lowering to
+//      CALL_NATIVE: an ordinary prelude-linked program reaches it.
+//   2. an id past the end of the table.
+//   3. a null ENTRY in a table that exists -- the shape of a table that carries
+//      some natives and withholds others.
+// All three were assert-only, so a Release build ran into undefined behaviour
+// instead of reporting anything. The message names the ID, because with a partial
+// table "which one is missing" is the whole question.
+//
+// The fourth case is the control: the same program against a table that HAS the
+// native must still run, so the guard cannot pass by refusing everything.
+// =============================================================================
+inline void test_native_unavailable() {
+    std::cout << "=== native unavailable (no table / bad id / null entry) ===\n";
+
+    // r0 = table[id](&r2, 2), with the id in r1 (call_native_id loads it there).
+    auto program = [](uint16_t id) {
+        Assembler as;
+        as.label("main");
+        as.C2(OpCode::LOAD_CONST, 2, 5);
+        as.C2(OpCode::LOAD_CONST, 3, 7);
+        as.call_native_id(0, 1, 2, 2, id);
+        as.J(OpCode::HALT);
+        return as.assemble();
+    };
+    // What the run threw, or "" when it completed.
+    auto fault_of = [](const std::vector<uint32_t>& bytecode,
+                       const std::vector<NativeFunc>* ntab) {
+        try {
+            execute(bytecode, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                    nullptr, nullptr, nullptr, ntab);
+        }
+        catch (const std::exception& e) { return std::string(e.what()); }
+        return std::string();
+    };
+
+    const std::vector<NativeFunc> one   = { native_add };            // ids: 0 only
+    const std::vector<NativeFunc> holed = { native_add, nullptr };   // id 1 present but null
+
+    const std::string no_table   = fault_of(program(0), nullptr);
+    const std::string bad_id     = fault_of(program(1), &one);
+    const std::string null_entry = fault_of(program(1), &holed);
+    const std::string control    = fault_of(program(0), &one);
+
+    std::cout << "  no table   : " << (no_table.empty()   ? "(no fault)" : no_table)   << "\n";
+    std::cout << "  bad id     : " << (bad_id.empty()     ? "(no fault)" : bad_id)     << "\n";
+    std::cout << "  null entry : " << (null_entry.empty() ? "(no fault)" : null_entry) << "\n";
+    std::cout << "  control    : " << (control.empty()    ? "ran" : control)           << "\n";
+
+    const bool all_faulted = !no_table.empty() && !bad_id.empty() && !null_entry.empty();
+    const bool names_the_id = no_table.find("native 0") != std::string::npos
+                           && bad_id.find("native 1") != std::string::npos
+                           && null_entry.find("native 1") != std::string::npos;
+    // A missing table is the embedder's mistake, so it says so instead of blaming the id.
+    const bool says_no_table = no_table.find("no native table") != std::string::npos;
+
+    std::cout << std::format("  all three faulted: {}\n", all_faulted   ? "PASS" : "FAIL");
+    std::cout << std::format("  message names id : {}\n", names_the_id  ? "PASS" : "FAIL");
+    std::cout << std::format("  missing table    : {}\n", says_no_table ? "PASS" : "FAIL");
+    std::cout << std::format("  control still ran: {}\n", control.empty() ? "PASS" : "FAIL");
+    check(all_faulted && names_the_id && says_no_table && control.empty());
 }
 
 // =============================================================================
@@ -2644,6 +2721,46 @@ inline bool fault_probe_once(int64_t kind, const char* want) {
     }
 }
 
+// The same through a map whose backing pointer is wild. With the translator on, an Int key makes
+// generated code fault itself, a Double key a C++ function that generated code called: the fault
+// must find its way out through the call thunk.
+inline Value native_wild_map(Value*, uint8_t, Context* ctx) {
+    GcObject* const m = ctx->vm->heap->alloc_slots_gc(GcObject::KIND_MAP, MAP_HDR_SLOTS, ctx);
+    m->slots()[MAP_SLOT_BACKING] = Value::fromPtr(reinterpret_cast<Value*>(uintptr_t{0x00007A00DEAD0000}));
+    m->slots()[MAP_SLOT_COUNT] = m->slots()[MAP_SLOT_USED] = Value::fromSigned48(0);
+    return Value::fromPtr(m->slots());
+}
+inline bool fault_probe_map(JitMode mode, bool int_key) {
+    Assembler as;
+    as.declare_fn("unused", 1, 0);
+    as.call_native_id(3, 1, 2, 1, 0);
+    if (int_key) as.load_const(4, 5); else as.load_double(4, 5.0);
+    as.load_const(5, 1); as.load_const(6, 1); as.load_const(7, 1);
+    as.MAP_SET(3, 4, 5);                                           // THE FAULTING ACCESS
+    as.J(OpCode::HALT);
+    as.label("unused");
+    as.J(OpCode::RET);
+    const auto bytecode = as.assemble();
+    std::vector<NativeFunc> ntab = { native_wild_map };
+    const JitStats before = jit_stats();
+    std::string    got    = "no fault";
+    set_jit_mode(mode);
+    try {
+        Heap heap(64 * 1024);
+        (void)execute(bytecode, &heap, nullptr, nullptr, 8, &as.constant_pool(), nullptr, nullptr, nullptr,
+                      &as.function_table(), nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr, &ntab);
+    } catch (const std::exception& e) { got = e.what(); }
+    set_jit_mode(JitMode::Off);
+    const JitStats after = jit_stats();
+    const size_t   set   = static_cast<size_t>(OpCode::MAP_SET);
+    const bool here = mode == JitMode::Off || !SKARN_HAS_JIT
+                   || (after.entries > before.entries && after.exits[set] == before.exits[set]);
+    const bool ok   = got.find("NOT a stack overflow") != std::string::npos && here;
+    std::cout << std::format("  map, mode {}, {} key: {}\n    caught: {}\n", static_cast<int>(mode),
+                             int_key ? "Int" : "Double", ok ? "PASS" : "FAIL", got);
+    return ok;
+}
+
 inline void test_fault_probe() {
     std::cout << "=== fault_probe (a real hardware fault, classified) ===\n";
     // A recovered hardware fault can leave the Heap's root list pointing at a dead frame,
@@ -2658,6 +2775,9 @@ inline void test_fault_probe() {
     std::cout << std::format("  recovered twice in a row:            {}\n",
                              again_ok ? "PASS" : "FAIL");
     check(stack_ok && wild_ok && again_ok);
+    for (int round = 0; round < 2; ++round)
+        for (const JitMode m : { JitMode::Off, JitMode::Eager, JitMode::Stress })
+            for (const bool int_key : { true, false }) check(fault_probe_map(m, int_key));
 }
 
 // =============================================================================
@@ -8392,6 +8512,51 @@ inline void test_bytes_append() {
 // grow/rehash path interleaved with the moving collector, and the invalid-key
 // trap. Six blocks, each with its own Heap. See op_map.h.
 // =============================================================================
+// The lookup every map opcode shares, and the store that refuses instead of growing.
+inline void test_map_find() {
+    std::cout << "=== map_find ===\n";
+    // A header and a table of eight pairs, both by hand: five keys fit before it must grow.
+    alignas(8) uint64_t table[1 + 16], head[1 + MAP_HDR_SLOTS];
+    GcObject* const backing = reinterpret_cast<GcObject*>(table);
+    GcObject* const map     = reinterpret_cast<GcObject*>(head);
+    GcObject o{};
+    o.kind = GcObject::KIND_ARRAY; o.size = 16 * sizeof(Value);            std::memcpy(table, &o, 8);
+    o.kind = GcObject::KIND_MAP;   o.size = MAP_HDR_SLOTS * sizeof(Value); std::memcpy(head, &o, 8);
+    for (int i = 0; i < 16; ++i) backing->slots()[i] = Value();
+    map->slots()[MAP_SLOT_BACKING] = Value::fromPtr(backing->slots());
+    map->slots()[MAP_SLOT_COUNT] = map->slots()[MAP_SLOT_USED] = Value::fromSigned48(0);
+    auto count = [&] { return map->slots()[MAP_SLOT_COUNT].asSigned48(); };
+    auto used  = [&] { return map->slots()[MAP_SLOT_USED].asSigned48(); };
+    // Three keys with one home slot, so that they form a chain.
+    std::vector<Value> k;
+    for (int64_t n = 0; k.size() < 3; ++n)
+        if ((Value::fromSigned48(n).hash() & 7) == 7) k.push_back(Value::fromSigned48(n));      // wraps round, too
+
+    check(!map_find(map, k[0]) && map_next(map, 0) == -1);
+    for (const Value key : k) check(map_try_set(map, key, Value::fromNil()));
+    check(count() == 3 && used() == 3);
+    check(map_find(map, k[2]) && map_has(map, k[2]) && map_get(map, k[2]).isNil());   // a Nil value is present
+    check(map_delete(map, k[1]) && !map_delete(map, k[1]) && !map_find(map, k[1]));
+    check(map_find(map, k[2]) != nullptr);                                  // behind the tombstone
+    check(count() == 2 && used() == 3);
+    check(map_try_set(map, k[1], Value::fromSigned48(5)) && count() == 3 && used() == 3);        // reused
+    check(map_get(map, k[1]).asSigned48() == 5);
+
+    alignas(8) uint64_t a[3]{}, b[3]{};                                     // equal strings, two objects
+    o.kind = GcObject::KIND_STRING; o.size = 9;
+    for (uint64_t* s : { a, b }) { std::memcpy(s, &o, 8); std::memcpy(s + 1, "abcdefgh", 9); }
+    const Value sa = Value::fromPtr(reinterpret_cast<GcObject*>(a)->slots());
+    const Value sb = Value::fromPtr(reinterpret_cast<GcObject*>(b)->slots());
+    check(map_try_set(map, sa, Value::fromSigned48(6)) && map_get(map, sb).asSigned48() == 6);
+    check(map_try_set(map, sb, Value::fromSigned48(7)) && count() == 4 && map_get(map, sa).asSigned48() == 7);
+    check(map_try_set(map, Value::fromDouble(1.0), Value::fromNil()) && !map_find(map, Value::fromSigned48(1)));
+    check(!map_try_set(map, Value::fromBool(true), Value::fromNil()) && count() == 5 && used() == 5);   // must grow
+    check(map_try_set(map, k[0], Value::fromSigned48(8)) && map_get(map, k[0]).asSigned48() == 8);      // an update need not
+    int live = 0;
+    for (int64_t p = map_next(map, -3); p >= 0; p = map_next(map, p + 1)) ++live;
+    check(live == 5 && map_next(map, 8) == -1);
+}
+
 inline void test_map() {
     std::cout << "=== map (MAP_NEW/GET/SET/LEN) ===\n";
 
@@ -10702,6 +10867,1527 @@ inline void test_num_branch() {
         }
         check(ok);
     } catch (const std::exception& e) { record_fail(e.what()); }
+}
+
+// =============================================================================
+// The baseline translator (Jit.h). Every test runs one program interpreted, translated and in
+// stress mode, and compares everything an execution leaves behind: the bottom of the register
+// stack bit for bit (so a slot a dying frame should have cleared shows up too) and the text of
+// a fault. Where there is no translator the three runs are the same interpreter.
+// =============================================================================
+struct JitRun {
+    std::vector<uint64_t> regs;
+    std::string           fault;
+    uint64_t              entries = 0;
+    bool operator==(const JitRun& o) const { return regs == o.regs && fault == o.fault; }
+};
+
+inline JitRun jit_run(Assembler& as, const std::vector<uint32_t>& code, uint8_t top, JitMode mode,
+                      Heap* heap = nullptr, StringInterner* interner = nullptr,
+                      const std::vector<std::string>* strings = nullptr) {
+    JitRun r;
+    const uint64_t before = jit_stats().entries;
+    set_jit_mode(mode);
+    try {
+        auto res = execute(code, heap, nullptr, interner, top, &as.constant_pool(), nullptr, strings,
+                           nullptr, &as.function_table(), nullptr, nullptr, 0, 0,
+                           &as.line_table(), &as.function_names(), &as.column_table(), &GC_NTAB);
+        for (int i = 0; i < 64; ++i) r.regs.push_back(std::bit_cast<uint64_t>(res.get_reg_base()[i]));
+    } catch (const std::exception& e) { r.fault = e.what(); }
+    set_jit_mode(JitMode::Off);
+    r.entries = jit_stats().entries - before;
+    return r;
+}
+
+// All three modes agree, and generated code really ran in the two that have it.
+inline bool jit_same(Assembler& as, uint8_t top, JitRun* out = nullptr) {
+    const auto   code   = as.assemble();
+    const JitRun plain  = jit_run(as, code, top, JitMode::Off);
+    const JitRun on     = jit_run(as, code, top, JitMode::Eager);
+    const JitRun stress = jit_run(as, code, top, JitMode::Stress);
+    if (out) *out = plain;
+    const bool ran = !SKARN_HAS_JIT || (on.entries > 0 && stress.entries > 0);
+    return plain == on && plain == stress && plain.entries == 0 && ran;
+}
+
+inline void test_jit_emitter() {
+    std::cout << "=== jit_emitter ===\n";
+    using namespace vm_jit;
+    using Reg = X64Emitter::Reg;
+    using Fp  = X64Emitter::Fp;
+    auto is = [](auto emit, std::vector<uint8_t> want) {
+        X64Emitter e;
+        emit(e);
+        return e.resolve() && e.code() == want;
+    };
+    check(is([](X64Emitter& e) { e.mov(Reg::rax, Reg::rdx); },               { 0x48, 0x89, 0xD0 }));
+    check(is([](X64Emitter& e) { e.mov(Reg::r11, Reg::rdx); },               { 0x49, 0x89, 0xD3 }));
+    check(is([](X64Emitter& e) { e.load(Reg::rax, Reg::rdx, 0); },           { 0x48, 0x8B, 0x02 }));
+    check(is([](X64Emitter& e) { e.load(Reg::r10, Reg::rdx, 8); },           { 0x4C, 0x8B, 0x52, 0x08 }));
+    check(is([](X64Emitter& e) { e.load(Reg::rax, Reg::rdx, 0x100); },       { 0x48, 0x8B, 0x82, 0x00, 0x01, 0x00, 0x00 }));
+    check(is([](X64Emitter& e) { e.store(Reg::r8, 8, Reg::rdx); },           { 0x49, 0x89, 0x50, 0x08 }));
+    check(is([](X64Emitter& e) { e.lea(Reg::r10, Reg::rdx, 16); },           { 0x4C, 0x8D, 0x52, 0x10 }));
+    check(is([](X64Emitter& e) { e.mov_imm64(Reg::r11, 0x1122334455667788ull); },
+             { 0x49, 0xBB, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 }));
+    check(is([](X64Emitter& e) { e.alu(Alu::Or, Reg::rax, Reg::r11); },      { 0x4C, 0x09, 0xD8 }));
+    check(is([](X64Emitter& e) { e.alu(Alu::Cmp, Reg::rax, Reg::r10); },     { 0x4C, 0x39, 0xD0 }));
+    check(is([](X64Emitter& e) { e.alu_mem(Alu::Add, Reg::rax, Reg::rdx, 8); }, { 0x48, 0x03, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.alu_mem(Alu::Cmp, Reg::r10, Reg::rcx, 24); }, { 0x4C, 0x3B, 0x51, 0x18 }));
+    check(is([](X64Emitter& e) { e.alu_imm(Alu::Sub, Reg::r8, 16); },        { 0x49, 0x83, 0xE8, 0x10 }));
+    check(is([](X64Emitter& e) { e.alu_imm(Alu::Or, Reg::rax, 0xFFFF); },    { 0x48, 0x81, 0xC8, 0xFF, 0xFF, 0x00, 0x00 }));
+    check(is([](X64Emitter& e) { e.mul_mem(Reg::rax, Reg::rdx, 8); },       { 0x48, 0x0F, 0xAF, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.shift(Shift::Shl, Reg::rax, 16); },       { 0x48, 0xC1, 0xE0, 0x10 }));
+    check(is([](X64Emitter& e) { e.shift(Shift::Sar, Reg::r10, 16); },       { 0x49, 0xC1, 0xFA, 0x10 }));
+    check(is([](X64Emitter& e) { e.cqo(); e.idiv(Reg::r10); },               { 0x48, 0x99, 0x49, 0xF7, 0xFA }));
+    check(is([](X64Emitter& e) { e.setcc_a(Cond::L); },                    { 0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC0 }));
+    check(is([](X64Emitter& e) { e.test_byte_mem(Reg::rdx, 8, 1); },         { 0xF6, 0x42, 0x08, 0x01 }));
+    check(is([](X64Emitter& e) { e.store_byte_index(Reg::rax, Reg::r9, 3); }, { 0x42, 0xC6, 0x04, 0x08, 0x03 }));
+    check(is([](X64Emitter& e) { e.load_index8(Reg::rax, Reg::r10, Reg::r9); },  { 0x4B, 0x8B, 0x04, 0xCA }));
+    check(is([](X64Emitter& e) { e.store_index8(Reg::r10, Reg::r9, Reg::rax); }, { 0x4B, 0x89, 0x04, 0xCA }));
+    check(is([](X64Emitter& e) { e.jmp_table(Reg::r10, Reg::rax); },        { 0x41, 0xFF, 0x24, 0x42 }));
+    check(is([](X64Emitter& e) { e.load16(Reg::r10, Reg::rax, -2); },        { 0x4C, 0x0F, 0xB7, 0x50, 0xFE }));
+    check(is([](X64Emitter& e) { e.load32(Reg::r11, Reg::rax, -8); },        { 0x44, 0x8B, 0x58, 0xF8 }));
+    check(is([](X64Emitter& e) { e.load32(Reg::rax, Reg::rax, -8); },        { 0x8B, 0x40, 0xF8 }));
+    check(is([](X64Emitter& e) { e.cmp32_mem(Reg::r10, Reg::r11, -8); },     { 0x45, 0x3B, 0x53, 0xF8 }));
+    check(is([](X64Emitter& e) { e.load8(Reg::rax, Reg::rax, 0); },          { 0x0F, 0xB6, 0x00 }));
+    check(is([](X64Emitter& e) { e.load8(Reg::rax, Reg::r11, -1); },         { 0x41, 0x0F, 0xB6, 0x43, 0xFF }));
+    check(is([](X64Emitter& e) { e.store8(Reg::rax, 0, Reg::r11); },         { 0x44, 0x88, 0x18 }));
+    check(is([](X64Emitter& e) { e.store8(Reg::r11, -1, Reg::r10); },        { 0x45, 0x88, 0x53, 0xFF }));
+    check(is([](X64Emitter& e) { e.cmp_byte_mem(Reg::rax, -3, 2); },         { 0x80, 0x78, 0xFD, 0x02 }));
+    check(is([](X64Emitter& e) { e.load16_index2(Reg::rax, Reg::rax, Reg::r10); }, { 0x4A, 0x0F, 0xB7, 0x04, 0x50 }));
+    check(is([](X64Emitter& e) { e.shift(Shift::Ror, Reg::rax, 8); },        { 0x48, 0xC1, 0xC8, 0x08 }));
+    check(is([](X64Emitter& e) { e.shift_by(Shift::Shl, Reg::rax, Reg::rax, Reg::r10); }, { 0xC4, 0xE2, 0xA9, 0xF7, 0xC0 }));
+    check(is([](X64Emitter& e) { e.shift_by(Shift::Sar, Reg::rax, Reg::rax, Reg::r10); }, { 0xC4, 0xE2, 0xAA, 0xF7, 0xC0 }));
+    check(is([](X64Emitter& e) { e.shift_by(Shift::Shr, Reg::rax, Reg::rax, Reg::r10); }, { 0xC4, 0xE2, 0xAB, 0xF7, 0xC0 }));
+    check(is([](X64Emitter& e) { e.neg(Reg::rax); },                         { 0x48, 0xF7, 0xD8 }));
+    check(is([](X64Emitter& e) { e.add_mem(Reg::r11, 0, Reg::r10); },        { 0x4D, 0x01, 0x13 }));
+    check(is([](X64Emitter& e) { e.add_mem_imm(Reg::r10, 0, 1); },           { 0x49, 0x81, 0x02, 0x01, 0x00, 0x00, 0x00 }));
+    check(is([](X64Emitter& e) { e.load_fp(Fp::F0, Reg::rdx, 8); },      { 0xF2, 0x0F, 0x10, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.store_fp(Reg::rdx, 0, Fp::Undef); },     { 0xF2, 0x0F, 0x11, 0x22 }));
+    check(is([](X64Emitter& e) { e.fp(FpOp::Add, Fp::F0, Fp::Zero); },       { 0xF2, 0x0F, 0x58, 0xC5 }));
+    check(is([](X64Emitter& e) { e.fp_mem(FpOp::Mul, Fp::F0, Reg::rdx, 8); }, { 0xF2, 0x0F, 0x59, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.fp_mem(FpOp::Sqrt, Fp::F0, Reg::rdx, 0); }, { 0xF2, 0x0F, 0x51, 0x02 }));
+    check(is([](X64Emitter& e) { e.fcmp(Fp::F0, Fp::F0); },             { 0x66, 0x0F, 0x2E, 0xC0 }));
+    check(is([](X64Emitter& e) { e.fcmp_mem(Fp::F0, Reg::rdx, 8); },     { 0x66, 0x0F, 0x2E, 0x42, 0x08 }));
+    check(is([](X64Emitter& e) { e.fp_zero(Fp::F0); },                      { 0x0F, 0x57, 0xC0 }));
+    check(is([](X64Emitter& e) { e.int_to_fp(Fp::F0, Reg::rax); },           { 0xF2, 0x48, 0x0F, 0x2A, 0xC0 }));
+    check(is([](X64Emitter& e) { e.fp_to_int(Reg::rax, Fp::F0, 0); },          { 0xF2, 0x48, 0x0F, 0x2C, 0xC0 }));
+    check(is([](X64Emitter& e) { e.move_bits(Fp::Undef, Reg::r11); },               { 0x66, 0x49, 0x0F, 0x6E, 0xE3 }));
+    check(is([](X64Emitter& e) { e.dup_low(Fp::Undef); },                      { 0x66, 0x0F, 0x6C, 0xE4 }));
+    check(is([](X64Emitter& e) { e.store_fp2(Reg::rdx, 16, Fp::Undef); },   { 0x0F, 0x11, 0x62, 0x10 }));
+    check(is([](X64Emitter& e) { e.load_index1(Reg::rax, Reg::r8, Reg::r10); }, { 0x4B, 0x8B, 0x04, 0x10 }));
+    check(is([](X64Emitter& e) { e.mul(Reg::r10, Reg::rax); }, { 0x4C, 0x0F, 0xAF, 0xD0 }));
+    check(is([](X64Emitter& e) { e.move_bits(Fp::F1, Reg::r9); }, { 0x66, 0x49, 0x0F, 0x6E, 0xC9 }));
+    check(is([](X64Emitter& e) { e.move_bits(Reg::r9, Fp::F1); }, { 0x66, 0x49, 0x0F, 0x7E, 0xC9 }));
+    check(is([](X64Emitter& e) { e.move_bits(Reg::rax, Fp::F0); }, { 0x66, 0x48, 0x0F, 0x7E, 0xC0 }));
+    check(is([](X64Emitter& e) { e.call_reg(Reg::rax); }, { 0xFF, 0xD0 }));
+    check(is([](X64Emitter& e) { e.call_reg(Reg::r11); }, { 0x41, 0xFF, 0xD3 }));
+    check(is([](X64Emitter& e) { auto l = e.new_label(); e.bind(l); e.call(l); }, { 0xE8, 0xFB, 0xFF, 0xFF, 0xFF }));
+    check(is([](X64Emitter& e) { e.sub_rsp(64); }, { 0x48, 0x83, 0xEC, 0x40 }));
+    check(is([](X64Emitter& e) { e.add_rsp(64); }, { 0x48, 0x83, 0xC4, 0x40 }));
+    check(is([](X64Emitter& e) { e.store_rsp(32, Reg::rcx); }, { 0x48, 0x89, 0x4C, 0x24, 0x20 }));
+    check(is([](X64Emitter& e) { e.store_rsp(56, Reg::r9); }, { 0x4C, 0x89, 0x4C, 0x24, 0x38 }));
+    check(is([](X64Emitter& e) { e.load_rsp(Reg::rdx, 40); }, { 0x48, 0x8B, 0x54, 0x24, 0x28 }));
+    check(is([](X64Emitter& e) { e.load_rsp(Reg::r8, 48); }, { 0x4C, 0x8B, 0x44, 0x24, 0x30 }));
+    check(is([](X64Emitter& e) { e.ret(); e.align4(); e.data({ 1, 2 }); }, { 0xC3, 0xCC, 0xCC, 0xCC, 0x01, 0x02 }));
+    check(is([](X64Emitter& e) { e.jmp_reg(Reg::rax); },                     { 0xFF, 0xE0 }));
+    check(is([](X64Emitter& e) { auto l = e.new_label(); e.bind(l); e.jmp(l); }, { 0xE9, 0xFB, 0xFF, 0xFF, 0xFF }));
+    check(is([](X64Emitter& e) { auto l = e.new_label(); e.jcc(Cond::GE, l); e.ret(); e.bind(l); },
+             { 0x0F, 0x8D, 0x01, 0x00, 0x00, 0x00, 0xC3 }));
+}
+
+// The arm64 encoder produces bytes in a host buffer, so its encodings are checked on every platform.
+inline void test_jit_emitter_a64() {
+    std::cout << "=== jit_emitter_a64 ===\n";
+    using namespace vm_jit;
+    using Reg = A64Emitter::Reg;
+    using Fp  = A64Emitter::Fp;
+    auto is = [](auto emit, std::vector<uint32_t> want) {
+        A64Emitter e;
+        emit(e);
+        return e.resolve() && e.size() == 4 * want.size()
+            && std::memcmp(e.code().data(), want.data(), e.size()) == 0;
+    };
+    // mov x8, x9
+    check(is([](A64Emitter& e) { e.mov(Reg::A, Reg::B); }, { 0xAA0903E8 }));
+    // ldr x8, [x12, #8]
+    check(is([](A64Emitter& e) { e.load(Reg::A, Reg::Window, 8); }, { 0xF9400588 }));
+    // ldur x10, [x8, #-8]
+    check(is([](A64Emitter& e) { e.load(Reg::Tag, Reg::A, -8); }, { 0xF85F810A }));
+    // mov x17, #40000; add x17, x12, x17; ldr x8, [x17]
+    check(is([](A64Emitter& e) { e.load(Reg::A, Reg::Window, 40000); }, { 0xD2938811, 0x8B110191, 0xF9400228 }));
+    // str x12, [x13, #8]
+    check(is([](A64Emitter& e) { e.store(Reg::Frames, 8, Reg::Window); }, { 0xF90005AC }));
+    // ldur w10, [x8, #-8]
+    check(is([](A64Emitter& e) { e.load32(Reg::Tag, Reg::A, -8); }, { 0xB85F810A }));
+    // ldurh w9, [x8, #-2]
+    check(is([](A64Emitter& e) { e.load16(Reg::B, Reg::A, -2); }, { 0x785FE109 }));
+    // ldurb w8, [x10, #-1]
+    check(is([](A64Emitter& e) { e.load8(Reg::A, Reg::Tag, -1); }, { 0x385FF148 }));
+    // strb w10, [x8]
+    check(is([](A64Emitter& e) { e.store8(Reg::A, 0, Reg::Tag); }, { 0x3900010A }));
+    // add x9, x12, #2040
+    check(is([](A64Emitter& e) { e.lea(Reg::B, Reg::Window, 2040); }, { 0x911FE189 }));
+    // movz x10, #0xFFF9, lsl #48
+    check(is([](A64Emitter& e) { e.mov_imm64(Reg::Tag, 0xFFF9000000000000ull); }, { 0xD2FFFF2A }));
+    // movn x8, #0xEDCB
+    check(is([](A64Emitter& e) { e.mov_imm64(Reg::A, 0xFFFFFFFFFFFF1234ull); }, { 0x929DB968 }));
+    // movz x8, #0x5678; movk x8, #0x1234, lsl #32
+    check(is([](A64Emitter& e) { e.mov_imm64(Reg::A, 0x0000123400005678ull); }, { 0xD28ACF08, 0xF2C24688 }));
+    // movz x8, #0
+    check(is([](A64Emitter& e) { e.mov_a_imm32(0); }, { 0xD2800008 }));
+    // ldr x8, [x9, x14, lsl #3]
+    check(is([](A64Emitter& e) { e.load_index8(Reg::A, Reg::B, Reg::Depth); }, { 0xF86E7928 }));
+    // str x8, [x9, x14, lsl #3]
+    check(is([](A64Emitter& e) { e.store_index8(Reg::B, Reg::Depth, Reg::A); }, { 0xF82E7928 }));
+    // ldr x8, [x13, x9]
+    check(is([](A64Emitter& e) { e.load_index1(Reg::A, Reg::Frames, Reg::B); }, { 0xF86969A8 }));
+    // ldrh w8, [x8, x9, lsl #1]
+    check(is([](A64Emitter& e) { e.load16_index2(Reg::A, Reg::A, Reg::B); }, { 0x78697908 }));
+    // mov x16, #3; strb w16, [x8, x14]
+    check(is([](A64Emitter& e) { e.store_byte_index(Reg::A, Reg::Depth, 3); }, { 0xD2800070, 0x382E6910 }));
+    // ubfx x8, x8, #0, #48
+    check(is([](A64Emitter& e) { e.low48(Reg::A); }, { 0xD340BD08 }));
+    // sbfx x9, x9, #0, #48
+    check(is([](A64Emitter& e) { e.sign48(Reg::B); }, { 0x9340BD29 }));
+    // orr x8, x8, x10
+    check(is([](A64Emitter& e) { e.alu(Alu::Or, Reg::A, Reg::Tag); }, { 0xAA0A0108 }));
+    // cmp x8, x9
+    check(is([](A64Emitter& e) { e.alu(Alu::Cmp, Reg::A, Reg::B); }, { 0xEB09011F }));
+    // ldr x16, [x12, #8]; sub x8, x8, x16
+    check(is([](A64Emitter& e) { e.alu_mem(Alu::Sub, Reg::A, Reg::Window, 8); }, { 0xF9400590, 0xCB100108 }));
+    // sub x13, x13, #16
+    check(is([](A64Emitter& e) { e.alu_imm(Alu::Sub, Reg::Frames, 16); }, { 0xD10041AD }));
+    // cmp x8, #5
+    check(is([](A64Emitter& e) { e.alu_imm(Alu::Cmp, Reg::A, 5); }, { 0xF100151F }));
+    // mov x16, #1; eor x8, x8, x16
+    check(is([](A64Emitter& e) { e.alu_imm(Alu::Xor, Reg::A, 1); }, { 0xD2800030, 0xCA100108 }));
+    // mul x9, x9, x8
+    check(is([](A64Emitter& e) { e.mul(Reg::B, Reg::A); }, { 0x9B087D29 }));
+    // lsl x8, x8, #16
+    check(is([](A64Emitter& e) { e.shift(Shift::Shl, Reg::A, 16); }, { 0xD370BD08 }));
+    // lsr x9, x9, #48
+    check(is([](A64Emitter& e) { e.shift(Shift::Shr, Reg::B, 48); }, { 0xD370FD29 }));
+    // asr x8, x8, #16
+    check(is([](A64Emitter& e) { e.shift(Shift::Sar, Reg::A, 16); }, { 0x9350FD08 }));
+    // ror x8, x8, #8
+    check(is([](A64Emitter& e) { e.shift(Shift::Ror, Reg::A, 8); }, { 0x93C82108 }));
+    // asr x8, x8, x9
+    check(is([](A64Emitter& e) { e.shift_by(Shift::Sar, Reg::A, Reg::A, Reg::B); }, { 0x9AC92908 }));
+    // neg x8, x8
+    check(is([](A64Emitter& e) { e.neg(Reg::A); }, { 0xCB0803E8 }));
+    // ldr x16, [x8, #8]; sub x16, x16, #1; str x16, [x8, #8]
+    check(is([](A64Emitter& e) { e.add_mem_imm(Reg::A, 8, -1); }, { 0xF9400510, 0xD1000610, 0xF9000510 }));
+    // sdiv x16, x8, x9; msub x8, x16, x9, x8
+    check(is([](A64Emitter& e) { e.divide(true); }, { 0x9AC90D10, 0x9B09A208 }));
+    // cset w8, lt
+    check(is([](A64Emitter& e) { e.setcc_a(Cond::L); }, { 0x1A9FA7E8 }));
+    // ldrb w16, [x12, #8]; tst w16, #1
+    check(is([](A64Emitter& e) { e.test_byte_mem(Reg::Window, 8, 1); }, { 0x39402190, 0x7200021F }));
+    // ldurb w16, [x8, #-3]; cmp w16, #2
+    check(is([](A64Emitter& e) { e.cmp_byte_mem(Reg::A, -3, 2); }, { 0x385FD110, 0x71000A1F }));
+    // ldur w16, [x10, #-8]; cmp w9, w16
+    check(is([](A64Emitter& e) { e.cmp32_mem(Reg::B, Reg::Tag, -8); }, { 0xB85F8150, 0x6B10013F }));
+    // ldr d0, [x12, #8]
+    check(is([](A64Emitter& e) { e.load_fp(Fp::F0, Reg::Window, 8); }, { 0xFD400580 }));
+    // stur q4, [x12, #8]
+    check(is([](A64Emitter& e) { e.store_fp2(Reg::Window, 8, Fp::Undef); }, { 0x3C808184 }));
+    // add x17, x12, #2040; str q4, [x17]
+    check(is([](A64Emitter& e) { e.store_fp2(Reg::Window, 2040, Fp::Undef); }, { 0x911FE191, 0x3D800224 }));
+    // ldr d16, [x12, #8]; fsub d0, d0, d16
+    check(is([](A64Emitter& e) { e.fp_mem(FpOp::Sub, Fp::F0, Reg::Window, 8); }, { 0xFD400590, 0x1E703800 }));
+    // fsqrt d0, d1
+    check(is([](A64Emitter& e) { e.fp(FpOp::Sqrt, Fp::F0, Fp::F1); }, { 0x1E61C020 }));
+    // fcmp d0, d0
+    check(is([](A64Emitter& e) { e.fcmp(Fp::F0, Fp::F0); }, { 0x1E602000 }));
+    // fmov d5, xzr
+    check(is([](A64Emitter& e) { e.fp_zero(Fp::Zero); }, { 0x9E6703E5 }));
+    // dup v4.2d, v4.d[0]
+    check(is([](A64Emitter& e) { e.dup_low(Fp::Undef); }, { 0x4E080484 }));
+    // scvtf d0, x8
+    check(is([](A64Emitter& e) { e.int_to_fp(Fp::F0, Reg::A); }, { 0x9E620100 }));
+    // fmov d1, x14
+    check(is([](A64Emitter& e) { e.move_bits(Fp::F1, Reg::Depth); }, { 0x9E6701C1 }));
+    // fmov x14, d1
+    check(is([](A64Emitter& e) { e.move_bits(Reg::Depth, Fp::F1); }, { 0x9E66002E }));
+    // fcmp d0, d0; b.vs .+8; fcvtzs x8, d0
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.fp_to_int(Reg::A, Fp::F0, l); e.bind(l); }, { 0x1E602000, 0x54000046, 0x9E780008 }));
+    // br x8
+    check(is([](A64Emitter& e) { e.jmp_reg(Reg::A); }, { 0xD61F0100 }));
+    // add x17, x9, x8, lsl #1; ldr x16, [x17]; br x16
+    check(is([](A64Emitter& e) { e.jmp_table(Reg::B, Reg::A); }, { 0x8B080531, 0xF9400230, 0xD61F0200 }));
+    // b .
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.bind(l); e.jmp(l); }, { 0x14000000 }));
+    // bl .
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.bind(l); e.call(l); }, { 0x94000000 }));
+    // b.lo .+4
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.jcc(Cond::B, l); e.bind(l); }, { 0x54000023 }));
+    // b.hi .
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.bind(l); e.jcc(Cond::A, l); }, { 0x54000008 }));
+    // cbz x8, .
+    check(is([](A64Emitter& e) { auto l = e.new_label(); e.bind(l); e.jump_if_zero(Reg::A, l); }, { 0xB4000008 }));
+    // cbnz x8, .+8; b .-4
+    check(is([](A64Emitter& e) { e.restart(true); auto l = e.new_label(); e.bind(l); e.jump_if_zero(Reg::A, l); }, { 0xB5000048, 0x17FFFFFF }));
+    // b.hi .+8; b .-4
+    check(is([](A64Emitter& e) { e.restart(true); auto l = e.new_label(); e.bind(l); e.jcc(Cond::BE, l); }, { 0x54000048, 0x17FFFFFF }));
+    // stp x29, x30, [sp, #-16]!; mov x29, sp; mov x11, x0; mov x8, x1
+    check(is([](A64Emitter& e) { e.enter(); }, { 0xA9BF7BFD, 0x910003FD, 0xAA0003EB, 0xAA0103E8 }));
+    // mov x0, x8; ldp x29, x30, [sp], #16; ret
+    check(is([](A64Emitter& e) { e.leave(); }, { 0xAA0803E0, 0xA8C17BFD, 0xD65F03C0 }));
+    // A conditional branch reaches 2^18 instructions; beyond that only the far form does.
+    auto over = [](bool far_branches, int between) {
+        A64Emitter e;
+        e.restart(far_branches);
+        const auto l = e.new_label();
+        e.jcc(Cond::E, l);
+        for (int i = 0; i < between; ++i) e.neg(Reg::A);
+        e.bind(l);
+        return e.resolve();
+    };
+    check(over(false, 262142) && !over(false, 262143) && over(true, 262143));
+}
+
+// Every arithmetic, compare and branch template on every pair of values around the edges of the
+// 48-bit range, with distinct and with aliasing registers.
+inline void test_jit_ops() {
+    std::cout << "=== jit_ops ===\n";
+    constexpr int64_t MAX48 = 140737488355327LL, MIN48 = -MAX48 - 1;
+    const std::vector<int64_t> values = { 0, 1, -1, 2, -7, 65536, 16777216, MAX48, MIN48, MAX48 - 1, MIN48 + 1 };
+    enum Kind { Arith, Unary, Branch, Bool };
+    struct Case { OpCode op; Kind kind; };
+    const std::vector<Case> cases = {
+        { OpCode::ADD_INT, Arith }, { OpCode::SUB_INT, Arith }, { OpCode::MUL_INT, Arith },
+        { OpCode::DIV_INT, Arith }, { OpCode::MOD_INT, Arith },
+        { OpCode::SET_EQ, Arith },  { OpCode::SET_LT, Arith },  { OpCode::SET_LE, Arith },
+        { OpCode::INCR, Unary },    { OpCode::DECR, Unary },
+        { OpCode::BEQ_INT, Branch }, { OpCode::BNE_INT, Branch },
+        { OpCode::BLT_INT, Branch }, { OpCode::BGE_INT, Branch },
+        { OpCode::BT, Bool },        { OpCode::BF, Bool },
+    };
+    for (const Case& c : cases) {
+        int bad = 0;
+        for (const int64_t a : values) for (const int64_t b : values) for (int alias = 0; alias < 3; ++alias) {
+            if (c.kind != Arith && alias) continue;
+            Assembler as;
+            as.declare_fn("f", 4, 2);
+            as.load_const(1, a);
+            as.load_const(2, b);
+            as.CALL("f");
+            as.J(OpCode::HALT);
+            as.label("f");
+            as.C2(OpCode::LOAD_CONST, 3, 5);
+            switch (c.kind) {
+            case Arith:                       // f = a op b, or in place over either operand
+                as.R6(c.op, alias == 0 ? 3 : alias == 1 ? 0 : 1, 0, 1);
+                if (alias != 1) as.R6(OpCode::MOV, 0, alias == 0 ? 3 : 1, 0);
+                break;
+            case Unary:
+                as.C2(c.op, 0);
+                break;
+            case Branch:
+                as.B(c.op, 0, 1, "taken");
+                as.C2(OpCode::LOAD_CONST, 3, 6);
+                as.label("taken");
+                as.R6(OpCode::MOV, 0, 3, 0);
+                break;
+            case Bool:
+                as.R6(OpCode::SET_LT, 0, 0, 1);
+                as.B1(c.op, 0, "taken");
+                as.C2(OpCode::LOAD_CONST, 3, 6);
+                as.label("taken");
+                as.R6(OpCode::MOV, 0, 3, 0);
+                break;
+            }
+            as.J(OpCode::RET);
+            if (!jit_same(as, 1)) ++bad;
+        }
+        if (bad) std::cout << "  opcode " << static_cast<int>(c.op) << ": " << bad << " mismatches\n";
+        check(bad == 0);
+    }
+}
+
+// What the programs below need besides their code. Each run gets a heap of its own.
+struct JitWorld {
+    size_t                semi    = 64 * 1024;
+    std::vector<uint16_t> traits;
+    uint32_t              methods = 0;
+};
+
+// Like jit_run, with a heap, structs, traits and the real natives. A pointer left in a register is
+// recorded as the header it leads to, because two heaps have two addresses; the heap's own
+// counters are compared as well, since generated code allocates by itself.
+inline JitRun jit_run_world(Assembler& as, const std::vector<uint32_t>& code, uint8_t top, JitMode mode,
+                            const JitWorld& w) {
+    static const std::vector<NativeFunc> natives = build_native_table();
+    JitRun         r;
+    Heap           heap(w.semi);
+    StringInterner interner;
+    const uint32_t width  = BUILTIN_COUNT + static_cast<uint32_t>(as.struct_types().size());
+    const uint64_t before = jit_stats().entries;
+    set_jit_mode(mode);
+    try {
+        auto res = execute(code, &heap, nullptr, &interner, top, &as.constant_pool(), &as.struct_types(),
+                           &as.string_literals(), nullptr, &as.function_table(), nullptr,
+                           w.methods ? &w.traits : nullptr, width, w.methods,
+                           &as.line_table(), &as.function_names(), &as.column_table(), &natives);
+        for (int i = 0; i < 64; ++i) {
+            const Value v = res.get_reg_base()[i];
+            r.regs.push_back(v.isPtr() && i < top ? std::bit_cast<uint64_t>(*GcObject::from_slots(v.asPtr()))
+                                                  : std::bit_cast<uint64_t>(v));
+        }
+    } catch (const std::exception& e) { r.fault = e.what(); }
+    set_jit_mode(JitMode::Off);
+    r.entries = jit_stats().entries - before;
+    r.regs.push_back(heap.stats().objects_alloced);
+    r.regs.push_back(heap.stats().bytes_alloced);
+    r.regs.push_back(heap.stats().collections);
+    r.regs.push_back(heap.stats().survivors_sum);
+    return r;
+}
+inline bool jit_same_world(Assembler& as, uint8_t top, const JitWorld& w = {}, JitRun* out = nullptr) {
+    const auto   code   = as.assemble();
+    const JitRun plain  = jit_run_world(as, code, top, JitMode::Off, w);
+    const JitRun on     = jit_run_world(as, code, top, JitMode::Eager, w);
+    const JitRun stress = jit_run_world(as, code, top, JitMode::Stress, w);
+    if (out) *out = plain;
+    const bool ran = !SKARN_HAS_JIT || (on.entries > 0 && stress.entries > 0);
+    return plain == on && plain == stress && plain.entries == 0 && ran;
+}
+
+// The polymorphic numeric opcodes, the conversions, the bit operations and the two inlined
+// natives, bit for bit. A NaN, a zero of either sign and an Int operand are the cases that a
+// translation gets wrong silently.
+inline void test_jit_num_ops() {
+    std::cout << "=== jit_num_ops ===\n";
+    const double inf = std::numeric_limits<double>::infinity(), tiny = std::numeric_limits<double>::denorm_min();
+    std::vector<Value> doubles, ints, mixed;
+    for (const double d : { 0.0, -0.0, 1.0, -1.0, 0.1, -2.5, 1e308, -1e308, tiny, -tiny, inf, -inf, std::nan(""),
+                            140737488355327.0, 140737488355328.0, -140737488355328.0, -140737488355329.0 })
+        doubles.push_back(Value::fromDouble(d));
+    for (const int64_t i : { 0LL, 1LL, -1LL, 3LL, 47LL, 48LL, 63LL, 64LL, 65LL, 0xFF00FFLL, 140737488355327LL, -140737488355328LL })
+        ints.push_back(Value::fromSigned48(i));
+    mixed = doubles;
+    mixed.insert(mixed.end(), { ints[0], ints[1], ints[2], ints[10], ints[11] });
+
+    enum Kind { Arith, Unary, Branch, Native };
+    struct Case { OpCode op; Kind kind; const std::vector<Value>& values; uint16_t native = 0; };
+    const std::vector<Case> cases = {
+        { OpCode::ADD, Arith, mixed }, { OpCode::SUB, Arith, mixed }, { OpCode::MUL, Arith, mixed },
+        { OpCode::DIV, Arith, mixed },
+        { OpCode::SET_EQ_NUM, Arith, mixed }, { OpCode::SET_NE_NUM, Arith, mixed }, { OpCode::SET_LT_NUM, Arith, mixed },
+        { OpCode::SET_LE_NUM, Arith, mixed }, { OpCode::SET_GT_NUM, Arith, mixed }, { OpCode::SET_GE_NUM, Arith, mixed },
+        { OpCode::BEQ_NUM, Branch, mixed }, { OpCode::BNE_NUM, Branch, mixed }, { OpCode::BLT_NUM, Branch, mixed },
+        { OpCode::BLE_NUM, Branch, mixed }, { OpCode::BGT_NUM, Branch, mixed }, { OpCode::BGE_NUM, Branch, mixed },
+        { OpCode::NEG, Unary, mixed }, { OpCode::D2I, Unary, mixed }, { OpCode::I2D, Unary, ints },
+        { OpCode::NEG_INT, Unary, ints },
+        { OpCode::AND_INT, Arith, ints }, { OpCode::OR_INT, Arith, ints }, { OpCode::XOR_INT, Arith, ints },
+        { OpCode::SHL_INT, Arith, ints }, { OpCode::SHR_INT, Arith, ints }, { OpCode::USHR_INT, Arith, ints },
+        { OpCode::CALL_NATIVE, Native, mixed, NATIVE_SQRT }, { OpCode::CALL_NATIVE, Native, mixed, NATIVE_FABS },
+    };
+    for (const Case& c : cases) {
+        int bad = 0;
+        // One program per first operand: f is called with every second one, each result kept in
+        // a register of its own.
+        const int partners = c.kind == Arith || c.kind == Branch ? static_cast<int>(c.values.size()) : 1;
+        for (const Value a : c.values) for (int alias = 0; alias < (c.kind == Arith ? 3 : 1); ++alias) {
+            Assembler as;
+            as.declare_fn("f", 5, 2);
+            const uint8_t top = static_cast<uint8_t>(partners);
+            for (int k = 0; k < partners; ++k) {
+                const Value b = c.values[static_cast<size_t>(k)];
+                if (c.op == OpCode::DIV && a.isInt() && b.isInt() && b.asSigned48() == 0) continue;   // a fault
+                as.load_constant(top, a);
+                as.load_constant(static_cast<uint8_t>(top + 1), b);
+                as.CALL("f");
+                as.R6(OpCode::MOV_TAKE, static_cast<uint8_t>(k), top, 0);
+            }
+            as.J(OpCode::HALT);
+            as.label("f");
+            as.C2(OpCode::LOAD_CONST, 3, 5);
+            switch (c.kind) {
+            case Arith:
+                as.R6(c.op, alias == 0 ? 3 : alias == 1 ? 0 : 1, 0, 1);
+                if (alias != 1) as.R6(OpCode::MOV, 0, alias == 0 ? 3 : 1, 0);
+                break;
+            case Unary:
+                as.R6(c.op, 0, 0, 0);
+                break;
+            case Branch:
+                as.B(c.op, 0, 1, "taken");
+                as.C2(OpCode::LOAD_CONST, 3, 6);
+                as.label("taken");
+                as.R6(OpCode::MOV, 0, 3, 0);
+                break;
+            case Native:
+                as.call_native_id(0, 4, 0, 1, c.native);
+                break;
+            }
+            as.J(OpCode::RET);
+            JitRun r;
+            if (!jit_same_world(as, top, {}, &r) || !r.fault.empty()) ++bad;
+        }
+        if (bad) std::cout << "  opcode " << static_cast<int>(c.op) << ": " << bad << " mismatches\n";
+        check(bad == 0);
+    }
+}
+
+// Generated code allocates by itself until the semispace is full. A list grows while garbage is
+// made around it, so many collections fall between the allocations; then the list, an array and
+// a vector are read back.
+inline void test_jit_alloc() {
+    std::cout << "=== jit_alloc ===\n";
+    for (const size_t semi : { size_t{ 4096 }, size_t{ 4104 }, size_t{ 64 * 1024 } }) {
+        Assembler as;
+        const uint16_t node  = as.define_struct("Node", { "next", "v", "w" });
+        const uint16_t empty = as.define_struct("Empty", {});
+        as.declare_fn("build", 10, 1);
+        as.declare_fn("sum", 8, 1);
+        as.load_const(3, 3000);
+        as.CALL("build");
+        as.R6(OpCode::MOV_TAKE, 0, 3, 0);
+        as.R6(OpCode::MOV, 3, 0, 0);
+        as.CALL("sum");
+        as.R6(OpCode::MOV_TAKE, 1, 3, 0);
+        as.J(OpCode::HALT);
+
+        as.label("build");                    // a node for every eighth i, garbage for the others
+        as.C2(OpCode::LOAD_CONST, 1, 0);      // i
+        as.C2(OpCode::LOAD_CONST, 2, 0);      // the list; Int 0 ends it
+        as.C2(OpCode::LOAD_CONST, 3, 7);
+        as.C2(OpCode::LOAD_CONST, 4, 0);
+        as.label("next");
+        as.NEW_STRUCT(5, node);
+        as.SET_PROP(5, 0, 2);
+        as.SET_PROP(5, 1, 1);
+        as.R6(OpCode::I2D, 6, 1, 0);
+        as.SET_PROP(5, 2, 6);
+        as.NEW_STRUCT(7, empty);
+        as.GET_TYPE_ID(8, 7);
+        as.R6(OpCode::AND_INT, 6, 1, 3);
+        as.B(OpCode::BNE_INT, 6, 4, "garbage");
+        as.R6(OpCode::MOV, 2, 5, 0);
+        as.label("garbage");
+        as.C2(OpCode::INCR, 1);
+        as.B(OpCode::BLT_INT, 1, 0, "next");
+        as.R6(OpCode::MOV, 0, 2, 0);
+        as.J(OpCode::RET);
+
+        as.label("sum");
+        as.C2(OpCode::LOAD_CONST, 1, 0);
+        as.C2(OpCode::LOAD_CONST, 2, 0);
+        as.label("walk");
+        as.GET_TYPE_ID(3, 0);
+        as.B(OpCode::BLT_INT, 3, 2, "end");
+        as.GET_PROP(4, 0, 1);
+        as.R6(OpCode::ADD_INT, 1, 1, 4);
+        as.GET_PROP(0, 0, 0);
+        as.J(OpCode::J, "walk");
+        as.label("end");
+        as.R6(OpCode::MOV, 0, 1, 0);
+        as.J(OpCode::RET);
+
+        JitRun r;
+        check(jit_same_world(as, 3, { semi }, &r));
+        check(r.fault.empty() && r.regs[1] == std::bit_cast<uint64_t>(Value::fromSigned48(8 * 375 * 374 / 2)));
+        check(r.regs[66] > 0);                // it did collect
+    }
+    for (const bool vec : { false, true }) {  // elements: written, read back and counted
+        Assembler as;
+        as.declare_fn("f", 9, 1);
+        as.load_const(1, 100);
+        as.CALL("f");
+        as.R6(OpCode::MOV_TAKE, 0, 1, 0);
+        as.J(OpCode::HALT);
+        as.label("f");
+        as.C2(OpCode::LOAD_CONST, 2, 0);
+        as.C2(OpCode::LOAD_CONST, 6, 0);
+        if (vec) as.VEC_NEW(1); else as.ANEW(1, 0);
+        as.label("fill");
+        if (vec) as.VEC_PUSH(1, 2);
+        as.R6(OpCode::MUL_INT, 3, 2, 2);
+        as.ARRAY_SET(1, 2, 3);
+        as.ARRAY_GET(4, 1, 2);
+        as.R6(OpCode::ADD_INT, 6, 6, 4);
+        as.LEN(5, 1);
+        as.R6(OpCode::ADD_INT, 6, 6, 5);
+        as.C2(OpCode::INCR, 2);
+        as.B(OpCode::BLT_INT, 2, 0, "fill");
+        as.R6(OpCode::MOV, 0, 6, 0);
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_same_world(as, 1, {}, &r));
+        check(r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(328350 + (vec ? 5050 : 10000))));
+    }
+}
+
+// A vector as a stack: pushed past several growths while garbage forces collections, popped until
+// it is empty and once more. What it held must be collectable afterwards -- a slot that kept
+// its value would show in the survivors the runs are compared by.
+inline void test_jit_vec() {
+    std::cout << "=== jit_vec ===\n";
+    Assembler as;
+    const uint16_t node = as.define_struct("Node", { "v" });
+    as.declare_fn("f", 9, 1);
+    as.load_const(1, 700);
+    as.CALL("f");
+    as.R6(OpCode::MOV_TAKE, 0, 1, 0);
+    as.J(OpCode::HALT);
+    as.label("f");
+    as.VEC_NEW(1);
+    as.C2(OpCode::LOAD_CONST, 2, 0);          // round
+    as.C2(OpCode::LOAD_CONST, 8, 0);          // sum
+    as.C2(OpCode::LOAD_CONST, 7, 5);
+    as.label("round");
+    as.C2(OpCode::LOAD_CONST, 3, 0);
+    as.label("push");
+    as.NEW_STRUCT(4, node);
+    as.SET_PROP(4, 0, 3);
+    as.VEC_PUSH(1, 4);
+    as.C2(OpCode::INCR, 3);
+    as.B(OpCode::BLT_INT, 3, 0, "push");
+    as.label("pop");
+    as.VEC_POP(4, 1);
+    as.GET_PROP(5, 4, 0);
+    as.R6(OpCode::ADD_INT, 8, 8, 5);
+    as.C2(OpCode::DECR, 3);
+    as.C2(OpCode::LOAD_CONST, 6, 0);
+    as.B(OpCode::BNE_INT, 3, 6, "pop");
+    as.VEC_POP(4, 1);                         // empty: Nil
+    as.C2(OpCode::INCR, 2);
+    as.B(OpCode::BLT_INT, 2, 7, "round");
+    as.R6(OpCode::MOV, 0, 8, 0);
+    as.J(OpCode::RET);
+    JitRun r;
+    check(jit_same_world(as, 1, { 24 * 1024 }, &r));
+    if (!r.fault.empty()) std::cout << "  " << r.fault << "\n";
+    check(r.regs.size() > 66 && r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(5 * 700 * 699 / 2)) && r.regs[66] > 0);
+}
+
+// A byte buffer, which shares its opcodes with arrays and vectors. Bytes beyond 0..255 are masked,
+// a write must leave both neighbours alone, and a buffer of capacity 0 grows through all its sizes.
+inline void test_jit_bytes() {
+    std::cout << "=== jit_bytes ===\n";
+    for (const int64_t n : { 1, 8, 9, 700 }) {
+        Assembler as;
+        as.declare_fn("f", 9, 1);
+        as.load_const(1, n);
+        as.CALL("f");
+        as.R6(OpCode::MOV_TAKE, 0, 1, 0);
+        as.J(OpCode::HALT);
+        as.label("f");
+        as.C2(OpCode::LOAD_CONST, 2, 0);
+        as.R6(OpCode::BYTES_NEW_CAP, 1, 2, 0);
+        as.C2(OpCode::LOAD_CONST, 8, 0);          // a mix of everything read
+        as.C2(OpCode::LOAD_CONST, 7, 37);
+        as.C2(OpCode::LOAD_CONST, 6, 31);
+        as.label("push");                         // -100, -63, ... : negative and above 255
+        as.R6(OpCode::MUL_INT, 3, 2, 7);
+        as.C2(OpCode::LOAD_CONST, 4, -100);
+        as.R6(OpCode::ADD_INT, 3, 3, 4);
+        as.VEC_PUSH(1, 3);
+        as.LEN(5, 1);
+        as.R6(OpCode::ADD_INT, 8, 8, 5);
+        as.C2(OpCode::INCR, 2);
+        as.B(OpCode::BLT_INT, 2, 0, "push");
+        as.C2(OpCode::LOAD_CONST, 2, 0);
+        as.label("set");                          // every third byte is written again
+        as.C2(OpCode::LOAD_CONST, 3, -2);
+        as.ARRAY_SET(1, 2, 3);
+        as.R6(OpCode::ADD_INT, 2, 2, 6);
+        as.B(OpCode::BLT_INT, 2, 0, "set");
+        as.C2(OpCode::LOAD_CONST, 2, 0);
+        as.label("get");
+        as.ARRAY_GET(3, 1, 2);
+        as.R6(OpCode::MUL_INT, 8, 8, 6);
+        as.R6(OpCode::ADD_INT, 8, 8, 3);
+        as.C2(OpCode::INCR, 2);
+        as.B(OpCode::BLT_INT, 2, 0, "get");
+        as.label("pop");
+        as.VEC_POP(3, 1);
+        as.R6(OpCode::MUL_INT, 8, 8, 6);
+        as.R6(OpCode::ADD_INT, 8, 8, 3);
+        as.C2(OpCode::DECR, 2);
+        as.C2(OpCode::LOAD_CONST, 4, 0);
+        as.B(OpCode::BNE_INT, 2, 4, "pop");
+        as.VEC_POP(3, 1);                         // empty: Nil
+        as.R6(OpCode::IS_NIL, 4, 3, 0);
+        as.LEN(5, 1);
+        as.R6(OpCode::ADD_INT, 0, 8, 5);
+        as.B1(OpCode::BT, 4, "nil");
+        as.C2(OpCode::LOAD_CONST, 0, 0);
+        as.label("nil");
+        as.J(OpCode::RET);
+
+        uint64_t mix = static_cast<uint64_t>(n * (n + 1) / 2);     // the same walk, on the host
+        std::vector<uint8_t> model;
+        for (int64_t k = 0; k < n; ++k) model.push_back(static_cast<uint8_t>(k * 37 - 100));
+        for (int64_t k = 0; k < n; k += 31) model[static_cast<size_t>(k)] = 254;
+        for (const uint8_t b : model) mix = mix * 31 + b;
+        for (size_t k = model.size(); k-- > 0; ) mix = mix * 31 + model[k];
+        JitRun r;
+        check(jit_same_world(as, 1, { 4096 }, &r));
+        if (!r.fault.empty()) std::cout << "  " << r.fault << "\n";
+        check(r.fault.empty() && r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(static_cast<int64_t>(mix))));
+    }
+    // Buffers are made until the heap has been full many times, at sizes around every rounding step
+    // and on both sides of the inline limit. Each is filled to its capacity and one byte beyond, so a
+    // size off by one makes it grow at another moment, which the heap's counters show, as they do a
+    // wrong footprint.
+    for (const size_t semi : { size_t{ 8192 }, size_t{ 8200 }, size_t{ 8208 } }) {
+        Assembler as;
+        as.declare_fn("f", 9, 1);
+        as.load_const(1, 1500);
+        as.CALL("f");
+        as.J(OpCode::HALT);
+        as.label("f");
+        as.C2(OpCode::LOAD_CONST, 2, 0);          // the capacity
+        as.C2(OpCode::LOAD_CONST, 8, 0);
+        as.label("next");
+        as.R6(OpCode::BYTES_NEW_CAP, 3, 2, 0);
+        as.VEC_NEW(4);
+        as.VEC_PUSH(4, 3);
+        as.ARRAY_GET(6, 4, 8);
+        as.R6(OpCode::BYTES_TO_STR, 7, 6, 0);
+        as.LEN(5, 7);
+        as.C2(OpCode::LOAD_CONST, 5, 0);
+        as.label("fill");
+        as.VEC_PUSH(3, 5);
+        as.C2(OpCode::INCR, 5);
+        as.B(OpCode::BGE_INT, 2, 5, "fill");
+        as.R6(OpCode::BYTES_TO_STR, 7, 3, 0);
+        as.C2(OpCode::INCR, 2);
+        as.B(OpCode::BLT_INT, 2, 0, "next");
+        as.LEN(0, 7);
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_same_world(as, 1, { semi }, &r));
+        if (!r.fault.empty()) std::cout << "  " << r.fault << "\n";
+        check(r.fault.empty() && r.regs[1] == std::bit_cast<uint64_t>(Value::fromSigned48(1500)) && r.regs[66] > 5);
+    }
+    // len() of every kind that has one.
+    Assembler as;
+    as.declare_fn("f", 9, 0);
+    as.CALL("f");
+    as.J(OpCode::HALT);
+    as.label("f");
+    as.load_const(1, 3);
+    as.C2(OpCode::LOAD_CONST, 7, 10);
+    as.ANEW(2, 1);
+    as.VEC_NEW(3);
+    as.VEC_PUSH(3, 1);
+    as.R6(OpCode::BYTES_NEW_CAP, 4, 1, 0);
+    as.VEC_PUSH(4, 1);
+    as.VEC_PUSH(4, 1);
+    as.R6(OpCode::MAP_NEW, 5, 0, 0);
+    as.MAP_SET(5, 1, 1);
+    as.MAP_SET(5, 7, 1);
+    as.R6(OpCode::TO_STRING, 6, 7, 0);            // "10"
+    as.C2(OpCode::LOAD_CONST, 0, 0);
+    for (const uint8_t coll : std::initializer_list<uint8_t>{ 2, 3, 4, 5, 6 }) {
+        as.LEN(8, coll);
+        as.R6(OpCode::MUL_INT, 0, 0, 7);
+        as.R6(OpCode::ADD_INT, 0, 0, 8);
+    }
+    as.J(OpCode::RET);
+    JitRun r;
+    check(jit_same_world(as, 1, {}, &r));
+    if (!r.fault.empty()) std::cout << "  " << r.fault << "\n";
+    check(r.fault.empty() && r.regs[1] == std::bit_cast<uint64_t>(Value::fromSigned48(31222)));
+}
+
+// Trait calls, function values and closures, each with callees that hold an instruction without a
+// template, so calls and returns cross between the engines in both directions. The closure
+// reads a capture after calling a plain function, which must have given its closure back.
+inline void test_jit_calls() {
+    std::cout << "=== jit_calls ===\n";
+    Assembler as;
+    const uint16_t point = as.define_struct("Point", { "x" });
+    const uint16_t other = as.define_struct("Other", { "x" });
+    const uint16_t show_p = as.declare_fn("show_point", 4, 1);
+    const uint16_t show_o = as.declare_fn("show_other", 3, 1);
+    const uint16_t show_i = as.declare_fn("show_int", 2, 1);
+    const uint16_t twice  = as.declare_fn("twice", 2, 1);
+    const uint16_t adder  = as.declare_fn("adder", 5, 1, 1);
+    as.declare_fn("deep", 6, 2);
+    as.load_const(0, 0);                      // sum
+    as.load_const(1, 0);                      // i
+    as.load_const(2, 300);
+    as.NEW_STRUCT(3, point);
+    as.SET_PROP(3, 0, 2);
+    as.NEW_STRUCT(4, other);
+    as.SET_PROP(4, 0, 2);
+    as.LOAD_FN(5, twice);
+    as.load_const(6, 1000);
+    as.MAKE_CLOSURE(7, adder, 6);
+    as.label("loop");
+    for (const uint8_t receiver : std::initializer_list<uint8_t>{ 3, 4, 1 }) {      // Point, Other, Int
+        as.R6(OpCode::MOV, 9, receiver, 0);
+        as.RESOLVE_CALL(1, 0);
+        as.R6(OpCode::ADD_INT, 0, 0, 9);
+    }
+    for (const uint8_t callee : std::initializer_list<uint8_t>{ 5, 7 }) {           // a function, a closure
+        as.R6(OpCode::MOV, 9, 1, 0);
+        as.CALL_INDIRECT(callee, 1);
+        as.R6(OpCode::ADD_INT, 0, 0, 9);
+    }
+    as.C2(OpCode::INCR, 1);
+    as.B(OpCode::BLT_INT, 1, 2, "loop");
+    as.R6(OpCode::MOV, 9, 3, 0);
+    as.load_const(10, 100'000);
+    as.CALL("deep");
+    as.R6(OpCode::MOV_TAKE, 8, 9, 0);
+    as.J(OpCode::HALT);
+
+    as.label("show_point");                   // x + 2 * x, through a call of its own
+    as.GET_PROP(1, 0, 0);
+    as.R6(OpCode::MOV, 4, 1, 0);
+    as.CALL("twice");
+    as.R6(OpCode::ADD_INT, 0, 1, 4);
+    as.J(OpCode::RET);
+    as.label("show_other");
+    as.IS_OBJECT(1, 0);                       // no template
+    as.GET_PROP(0, 0, 0);
+    as.J(OpCode::RET);
+    as.label("show_int");
+    as.R6(OpCode::NEG_INT, 0, 0, 0);
+    as.R6(OpCode::IS_INT, 1, 0, 0);           // no template, and nothing but a RET behind it
+    as.J(OpCode::RET);
+    as.label("twice");
+    as.R6(OpCode::ADD_INT, 0, 0, 0);
+    as.J(OpCode::RET);
+    as.label("adder");
+    as.R6(OpCode::MOV, 5, 0, 0);
+    as.CALL("twice");
+    as.LOAD_CAPTURE(1, 0);
+    as.R6(OpCode::ADD_INT, 0, 1, 5);
+    as.J(OpCode::RET);
+    as.label("deep");                         // recursion past the first stack commit
+    as.C2(OpCode::LOAD_CONST, 2, 0);
+    as.B(OpCode::BEQ_INT, 1, 2, "bottom");
+    as.R6(OpCode::MOV, 6, 0, 0);
+    as.R6(OpCode::MOV, 7, 1, 0);
+    as.C2(OpCode::DECR, 7);
+    as.RESOLVE_CALL(2, 1);
+    as.R6(OpCode::MOV_TAKE, 0, 6, 0);
+    as.C2(OpCode::INCR, 0);
+    as.J(OpCode::RET);
+    as.label("bottom");
+    as.C2(OpCode::LOAD_CONST, 0, 0);
+    as.J(OpCode::RET);
+
+    const uint32_t width = BUILTIN_COUNT + 2;
+    JitWorld w;
+    w.methods = 2;
+    w.traits.assign(width * 2, TRAIT_METHOD_NONE);
+    w.traits[BUILTIN_COUNT + point] = show_p;
+    w.traits[BUILTIN_COUNT + other] = show_o;
+    w.traits[TID_INT]               = show_i;
+    w.traits[width + BUILTIN_COUNT + point] = as.func_id("deep");
+    JitRun r;
+    check(jit_same_world(as, 9, w, &r));
+    if (!r.fault.empty()) std::cout << "  " << r.fault << "\n";
+    // 300 * (900 + 300 + 1000) + sum of i * (-1 + 2 + 2)
+    check(r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(300 * 2200 + 3 * 44850)));
+    check(r.regs[8] == std::bit_cast<uint64_t>(Value::fromSigned48(100'000)));
+}
+
+// The map templates. Random programs over keys of every permitted type, several of them with one
+// home slot at the end of the table, so that chains form, wrap round and run over tombstones; the
+// map grows on the way. The walk at the end puts every pair, in table order, into a register.
+inline void test_jit_map() {
+    std::cout << "=== jit_map ===\n";
+    constexpr uint8_t MAP = 0, CUR = 1, KEY = 2, SCRATCH = 19, RESULT = 20, RESULTS = 11, SIZE = 31, WALK = 32;
+    std::vector<Value> keys;
+    for (int64_t n = 0; keys.size() < 5; ++n)
+        if ((Value::fromSigned48(n).hash() & 31) == 31) keys.push_back(Value::fromSigned48(n));
+    for (const int64_t n : { int64_t{ 0 }, int64_t{ 1 }, int64_t{ -1 }, (int64_t{ 1 } << 47) - 1, -(int64_t{ 1 } << 47) })
+        keys.push_back(Value::fromSigned48(n));
+    keys.push_back(Value::fromDouble(1.0));
+    keys.push_back(Value::fromDouble(0.0));
+    keys.push_back(Value::fromBool(true));
+    keys.push_back(Value::fromNil());
+    const int immediates = static_cast<int>(keys.size());           // then "7" twice, as two objects
+    std::mt19937 rng(20);
+    auto pick = [&](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
+    int bad = 0, grown = 0;
+    for (int seed = 0; seed < 300; ++seed) {
+        Assembler as;
+        for (int k = 0; k < immediates; ++k) as.load_constant(static_cast<uint8_t>(KEY + k), keys[k]);
+        const uint8_t str = static_cast<uint8_t>(KEY + immediates);
+        as.load_str(str, "7");
+        as.load_const(SCRATCH, 7);
+        as.R6(OpCode::TO_STRING, str + 1, SCRATCH, 0);
+        as.MAP_NEW(MAP);
+        std::vector<uint8_t> present(immediates + 1, 0);
+        size_t most = 0;
+        const int warm = 5 + pick(60), inserts = 2 + pick(6);
+        for (int s = 0; s < warm + RESULTS; ++s) {
+            const uint8_t out   = s < warm ? SCRATCH : static_cast<uint8_t>(RESULT + s - warm);
+            const int     k     = pick(immediates + 2);
+            const int     id    = (std::min)(k, immediates);
+            const uint8_t key   = static_cast<uint8_t>(KEY + k);
+            const int     what  = pick(10);
+            if (what < inserts) {
+                as.load_const(out, 1000 * seed + s);
+                as.MAP_SET(MAP, key, out);
+                present[id] = 1;
+            } else {
+                // Now and then the result lands on the map's or the key's own register.
+                uint8_t from = MAP, by = key;
+                const int alias = pick(4);
+                if (alias == 0) { as.R6(OpCode::MOV, out, MAP, 0); from = out; }
+                if (alias == 1) { as.R6(OpCode::MOV, out, key, 0); by = out; }
+                switch (what % 4) {
+                case 0:  as.MAP_DELETE(out, from, by); present[id] = 0; break;
+                case 1:  as.MAP_HAS(out, from, by); break;
+                case 2:  if (present[id]) { as.MAP_GET_OR_TRAP(out, from, by); break; } [[fallthrough]];
+                default: as.MAP_GET(out, from, by); break;
+                }
+            }
+            most = (std::max)(most, static_cast<size_t>(std::count(present.begin(), present.end(), uint8_t{ 1 })));
+        }
+        grown += most > 11;                                         // past sixteen slots
+        as.LEN(SIZE, MAP);
+        as.load_const(CUR, -5);
+        for (int e = 0; e < 16; ++e) {
+            as.MAP_ITER_NEXT(CUR, MAP, CUR);
+            as.load_const(SCRATCH, -1);
+            as.B(OpCode::BEQ_INT, CUR, SCRATCH, "end");
+            as.MAP_KEY_AT(static_cast<uint8_t>(WALK + 2 * e), MAP, CUR);
+            as.MAP_VAL_AT(static_cast<uint8_t>(WALK + 2 * e + 1), MAP, CUR);
+            as.C2(OpCode::INCR, CUR);
+        }
+        as.label("end");
+        as.J(OpCode::HALT);
+        as.declare_fn("unused", 1, 0);
+        as.label("unused");
+        as.J(OpCode::RET);
+        JitRun r;
+        if (!jit_same_world(as, 64, {}, &r) || !r.fault.empty()) {
+            if (!bad++) std::cout << "  first failure at seed " << seed << ": " << r.fault << "\n";
+        }
+    }
+    check(bad == 0);
+    check(grown > 20);
+
+    // A window of fifty keys moves through the map, which so rehashes again and again, in a heap
+    // small enough to be collected all the while: m[i] = i; m[i] += m[i - 49]; delete(m, i - 49).
+    Assembler as;
+    as.declare_fn("f", 8, 0);
+    as.CALL("f");
+    as.R6(OpCode::MOV_TAKE, 0, 1, 0);
+    as.J(OpCode::HALT);
+    as.label("f");
+    as.MAP_NEW(1);
+    as.load_const(0, 0);                      // sum
+    as.load_const(2, 0);                      // i
+    as.load_const(3, 3000);
+    as.load_const(4, 49);
+    as.label("next");
+    as.MAP_SET(1, 2, 2);
+    as.R6(OpCode::SUB_INT, 5, 2, 4);
+    as.MAP_HAS(6, 1, 5);
+    as.B1(OpCode::BF, 6, "skip");
+    as.MAP_GET_OR_TRAP(6, 1, 5);
+    as.MAP_GET_OR_TRAP(7, 1, 2);
+    as.R6(OpCode::ADD_INT, 7, 7, 6);
+    as.MAP_SET(1, 2, 7);
+    as.R6(OpCode::ADD_INT, 0, 0, 7);
+    as.MAP_DELETE(6, 1, 5);
+    as.label("skip");
+    as.C2(OpCode::INCR, 2);
+    as.B(OpCode::BLT_INT, 2, 3, "next");
+    as.LEN(6, 1);
+    as.R6(OpCode::ADD_INT, 0, 0, 6);
+    as.J(OpCode::RET);
+    int64_t want = 49;                        // the length at the end
+    std::vector<int64_t> v(3000);
+    for (int64_t i = 0; i < 3000; ++i) { v[i] = i; if (i >= 49) want += v[i] += v[i - 49]; }
+    JitRun r;
+    check(jit_same_world(as, 1, { 12 * 1024 }, &r));
+    if (!r.fault.empty()) std::cout << "  " << r.fault << "\n";
+    check(r.regs.size() > 66 && r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(want)) && r.regs[66] > 0);
+}
+
+// A receiver of the wrong kind, an index out of bounds and a missing implementation: generated
+// code hands each to the interpreter, whose fault it is.
+inline void test_jit_heap_faults() {
+    std::cout << "=== jit_heap_faults ===\n";
+    struct Case { const char* want; std::function<void(Assembler&)> body; };
+    const std::vector<Case> cases = {      // r0 = a Point, r1 = a vector of one, r2 = Int 7, r3 = Int -1
+        { "field access on a non-struct value",     [](Assembler& as) { as.GET_PROP(4, 2, 0); } },
+        { "field access on a non-struct value",     [](Assembler& as) { as.GET_PROP(4, 1, 0); } },
+        { "field assignment on a non-struct value", [](Assembler& as) { as.SET_PROP(2, 0, 2); } },
+        { "field assignment on a non-struct value", [](Assembler& as) { as.SET_PROP(1, 0, 2); } },
+        { "array index out of bounds",              [](Assembler& as) { as.ARRAY_GET(4, 1, 2); } },
+        { "array index out of bounds",              [](Assembler& as) { as.ARRAY_GET(4, 1, 3); } },
+        { "array index out of bounds",              [](Assembler& as) { as.ARRAY_SET(1, 2, 2); } },
+        // r4 = a byte buffer of one, with room for seven: just past the end, inside the capacity,
+        // before the start, and empty
+        { "array index out of bounds",              [](Assembler& as) { as.R6(OpCode::BYTES_NEW_CAP, 4, 2, 0); as.VEC_PUSH(4, 2); as.C2(OpCode::LOAD_CONST, 5, 1); as.ARRAY_GET(5, 4, 5); } },
+        { "array index out of bounds",              [](Assembler& as) { as.R6(OpCode::BYTES_NEW_CAP, 4, 2, 0); as.VEC_PUSH(4, 2); as.C2(OpCode::LOAD_CONST, 5, 4); as.ARRAY_SET(4, 5, 2); } },
+        { "array index out of bounds",              [](Assembler& as) { as.R6(OpCode::BYTES_NEW_CAP, 4, 2, 0); as.VEC_PUSH(4, 2); as.ARRAY_GET(5, 4, 3); } },
+        { "array index out of bounds",              [](Assembler& as) { as.C2(OpCode::LOAD_CONST, 5, 0); as.R6(OpCode::BYTES_NEW_CAP, 4, 5, 0); as.ARRAY_GET(5, 4, 5); } },
+        { "push() on a non-vector",                 [](Assembler& as) { as.VEC_PUSH(0, 2); } },
+        { "capacity must be non-negative",          [](Assembler& as) { as.R6(OpCode::BYTES_NEW_CAP, 4, 3, 0); } },
+        { "pop() on a non-vector",                  [](Assembler& as) { as.VEC_POP(4, 0); } },
+        { "len() of a non-array",                   [](Assembler& as) { as.LEN(4, 0); } },
+        { "len() of a non-array",                   [](Assembler& as) { as.LEN(4, 2); } },
+        { "no trait implementation",                [](Assembler& as) { as.R6(OpCode::MOV, 6, 0, 0); as.RESOLVE_CALL(1, 0); } },
+        { "no trait implementation",                [](Assembler& as) { as.R6(OpCode::MOV, 6, 2, 0); as.RESOLVE_CALL(1, 0); } },
+        // r4 = an empty map, r0 is no map
+        { "map lookup on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_GET, 5, 0, 2); } },
+        { "map lookup on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_GET, 5, 2, 2); } },
+        { "invalid map key type", [](Assembler& as) { as.MAP_NEW(4); as.R6(OpCode::MAP_GET, 5, 4, 0); } },
+        { "map lookup on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_GET_OR_TRAP, 5, 0, 2); } },
+        { "map lookup on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_GET_OR_TRAP, 5, 2, 2); } },
+        { "invalid map key type", [](Assembler& as) { as.MAP_NEW(4); as.R6(OpCode::MAP_GET_OR_TRAP, 5, 4, 0); } },
+        { "map assignment on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_SET, 5, 0, 2); } },
+        { "map assignment on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_SET, 5, 2, 2); } },
+        { "invalid map key type", [](Assembler& as) { as.MAP_NEW(4); as.R6(OpCode::MAP_SET, 5, 4, 0); } },
+        { "has() on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_HAS, 5, 0, 2); } },
+        { "has() on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_HAS, 5, 2, 2); } },
+        { "invalid map key type", [](Assembler& as) { as.MAP_NEW(4); as.R6(OpCode::MAP_HAS, 5, 4, 0); } },
+        { "delete() on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_DELETE, 5, 0, 2); } },
+        { "delete() on a non-map value", [](Assembler& as) { as.R6(OpCode::MAP_DELETE, 5, 2, 2); } },
+        { "invalid map key type", [](Assembler& as) { as.MAP_NEW(4); as.R6(OpCode::MAP_DELETE, 5, 4, 0); } },
+        { "map key not found", [](Assembler& as) { as.MAP_NEW(4); as.MAP_GET_OR_TRAP(5, 4, 2); } },
+        { "map key not found", [](Assembler& as) { as.MAP_NEW(4); as.load_double(5, 7.0); as.MAP_SET(4, 2, 2); as.MAP_GET_OR_TRAP(5, 4, 5); } },
+        { "map key not found", [](Assembler& as) { as.MAP_NEW(4); as.MAP_SET(4, 2, 2); as.MAP_DELETE(5, 4, 2); as.MAP_GET_OR_TRAP(5, 4, 2); } },
+        { "map iteration on a non-map value", [](Assembler& as) { as.MAP_ITER_NEXT(5, 0, 2); } },
+        { "map key access on a non-map value", [](Assembler& as) { as.MAP_KEY_AT(5, 0, 2); } },
+        { "map iteration index out of range", [](Assembler& as) { as.MAP_NEW(4); as.MAP_KEY_AT(5, 4, 3); } },
+        { "map iteration index out of range", [](Assembler& as) { as.MAP_NEW(4); as.C2(OpCode::LOAD_CONST, 5, 8); as.MAP_KEY_AT(5, 4, 5); } },
+        { "map value access on a non-map value", [](Assembler& as) { as.MAP_VAL_AT(5, 0, 2); } },
+        { "map iteration index out of range", [](Assembler& as) { as.MAP_NEW(4); as.MAP_VAL_AT(5, 4, 3); } },
+        { "map iteration index out of range", [](Assembler& as) { as.MAP_NEW(4); as.C2(OpCode::LOAD_CONST, 5, 8); as.MAP_VAL_AT(5, 4, 5); } },
+        { "division by zero",                       [](Assembler& as) { as.C2(OpCode::LOAD_CONST, 4, 0); as.R6(OpCode::DIV, 4, 2, 4); } },
+    };
+    for (const Case& c : cases) {
+        Assembler as;
+        const uint16_t point = as.define_struct("Point", { "x" });
+        as.declare_fn("f", 6, 0);
+        as.set_pos(1, 1);
+        as.CALL("f");
+        as.J(OpCode::HALT);
+        as.label("f");
+        as.set_pos(3, 2);
+        as.NEW_STRUCT(0, point);
+        as.VEC_NEW(1);
+        as.VEC_PUSH(1, 0);
+        as.C2(OpCode::LOAD_CONST, 2, 7);
+        as.C2(OpCode::LOAD_CONST, 3, -1);
+        as.set_pos(9, 4);
+        c.body(as);
+        as.J(OpCode::RET);
+        JitWorld w;
+        w.methods = 1;
+        w.traits.assign(BUILTIN_COUNT + 1, TRAIT_METHOD_NONE);
+        JitRun r;
+        check(jit_same_world(as, 1, w, &r));
+        const bool ok = r.fault.find(c.want) != std::string::npos && r.fault.find("line 9 (in f)") != std::string::npos;
+        if (!ok) std::cout << "  got: " << r.fault << "\n";
+        check(ok);
+    }
+}
+
+// The remaining templates: a counted loop at top level, the constant loads and MOV_TAKE.
+inline void test_jit_loop() {
+    std::cout << "=== jit_loop ===\n";
+    Assembler as;
+    as.declare_fn("unused", 1, 0);
+    as.load_const(0, 0);
+    as.load_const(1, 0);
+    as.load_const(2, 1000);
+    as.label("top");
+    as.R6(OpCode::ADD_INT, 0, 0, 1);
+    as.load_double(3, 2.5);
+    as.load_const(4, -123456789012LL);
+    as.J(OpCode::NOP);
+    as.R6(OpCode::MOV, 5, 4, 0);
+    as.R6(OpCode::MOV_TAKE, 6, 5, 0);
+    as.C2(OpCode::INCR, 1);
+    as.B(OpCode::BLT_INT, 1, 2, "top");
+    as.J(OpCode::HALT);
+    as.label("unused");
+    as.J(OpCode::RET);
+    JitRun r;
+    check(jit_same(as, 8, &r));
+    check(r.regs.size() == 64 && r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(499500)));
+    check(r.regs.size() == 64 && r.regs[6] == std::bit_cast<uint64_t>(Value::fromSigned48(-123456789012LL)));
+}
+
+// A fault raised after a side exit reports the same message, position and call trace.
+inline void test_jit_fault() {
+    std::cout << "=== jit_fault ===\n";
+    for (const OpCode op : { OpCode::DIV_INT, OpCode::MOD_INT }) {
+        Assembler as;
+        as.declare_fn("outer", 2, 1);
+        as.declare_fn("inner", 3, 1);
+        as.set_pos(1, 1);
+        as.C2(OpCode::LOAD_CONST, 1, 9);
+        as.CALL("outer");
+        as.J(OpCode::HALT);
+        as.label("outer");
+        as.set_pos(5, 3);
+        as.R6(OpCode::MOV, 2, 0, 0);
+        as.CALL("inner");
+        as.R6(OpCode::MOV_TAKE, 0, 2, 0);
+        as.J(OpCode::RET);
+        as.label("inner");
+        as.set_pos(8, 7);
+        as.C2(OpCode::LOAD_CONST, 1, 0);
+        as.R6(op, 0, 0, 1);
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_same(as, 1, &r));
+        std::cout << "  " << r.fault << "\n";
+        check(r.fault.find("division by zero at line 8 (in inner)") != std::string::npos
+           && r.fault.find("line 5 (in outer)") != std::string::npos);
+    }
+}
+
+// Generated calls never grow a stack themselves: deep recursion crosses back to the interpreter
+// for each step, and endless recursion ends in the same located overflow.
+inline void test_jit_deep_recursion() {
+    std::cout << "=== jit_deep_recursion ===\n";
+    for (const bool endless : { false, true }) {
+        Assembler as;
+        as.declare_fn("down", 3, 1);
+        as.set_pos(1, 1);
+        as.load_const(1, 400'000);
+        as.CALL("down");
+        as.J(OpCode::HALT);
+        as.label("down");
+        as.set_pos(4, 2);
+        as.C2(OpCode::LOAD_CONST, 1, endless ? -1 : 0);
+        as.B(OpCode::BEQ_INT, 0, 1, "base");
+        as.R6(OpCode::MOV, 3, 0, 0);
+        if (!endless) as.C2(OpCode::DECR, 3);
+        as.CALL("down");
+        as.R6(OpCode::MOV_TAKE, 0, 3, 0);
+        as.C2(OpCode::INCR, 0);
+        as.J(OpCode::RET);
+        as.label("base");
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_same(as, 1, &r));
+        if (endless) check(r.fault.find("stack overflow at line 4 (in down)") != std::string::npos);
+        else check(r.regs.size() == 64 && r.regs[1] == std::bit_cast<uint64_t>(Value::fromSigned48(400'000)));
+    }
+}
+
+// Collections below generated frames. `keep` holds a heap string in a local while an interpreted
+// callee collects twice; `dirty` then leaves with a heap pointer in a local, and a later, larger
+// frame over the same slots collects again -- in Debug the root verifier would object to it.
+inline void test_jit_gc_roots() {
+    std::cout << "=== jit_gc_roots ===\n";
+    Assembler as;
+    as.declare_fn("keep",  4, 1);
+    as.declare_fn("dirty", 6, 1);
+    as.declare_fn("gc",    8, 0);
+    const std::vector<std::string> strings = { "left", "right" };
+    as.C2(OpCode::LOAD_STR, 0, 0);
+    as.C2(OpCode::LOAD_STR, 1, 1);
+    as.R6(OpCode::ADD, 2, 0, 1);              // a fresh string: only registers root it
+    as.R6(OpCode::MOV, 3, 2, 0);
+    as.CALL("keep");
+    as.R6(OpCode::MOV_TAKE, 2, 3, 0);
+    as.R6(OpCode::MOV, 3, 2, 0);
+    as.CALL("dirty");
+    as.R6(OpCode::MOV_TAKE, 1, 3, 0);
+    as.CALL("gc");
+    as.CALL("gc");
+    as.J(OpCode::HALT);
+    as.label("keep");
+    as.R6(OpCode::MOV, 3, 0, 0);
+    as.C2(OpCode::LOAD_CONST, 0, 0);
+    as.CALL("gc");
+    as.CALL("gc");
+    as.R6(OpCode::MOV, 0, 3, 0);
+    as.J(OpCode::RET);
+    as.label("dirty");
+    as.R6(OpCode::MOV, 5, 0, 0);
+    as.C2(OpCode::LOAD_CONST, 0, 7);
+    as.J(OpCode::RET);
+    as.label("gc");
+    as.call_native_id(0, 1, 2, 0, 0);         // GC_NTAB's native_collect
+    as.J(OpCode::RET);
+    const auto code = as.assemble();
+    for (const JitMode mode : { JitMode::Off, JitMode::Eager, JitMode::Stress }) {
+        Heap heap;
+        StringInterner interner;
+        set_jit_mode(mode);
+        const uint64_t before = jit_stats().entries;
+        try {
+            auto res = execute(code, &heap, nullptr, &interner, 3, &as.constant_pool(), nullptr, &strings,
+                               nullptr, &as.function_table(), nullptr, nullptr, 0, 0,
+                               nullptr, nullptr, nullptr, &GC_NTAB);
+            const Value*    r = res.get_reg_base();
+            const GcObject* s = GcObject::from_slots(r[2].asPtr());
+            check(r[2].isPtr() && s->kind == GcObject::KIND_STRING
+                  && std::string(s->bytes(), s->string_length()) == "leftright");
+            bool clean = true;                // no dead frame left a heap pointer behind
+            for (int i = 3; i < 32; ++i) clean = clean && !r[i].isPtr();
+            check(clean);
+        } catch (const std::exception& e) { record_fail(e.what()); }
+        set_jit_mode(JitMode::Off);
+        check(mode == JitMode::Off || !SKARN_HAS_JIT || jit_stats().entries > before);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// When a function is translated and when an entry is taken back. IS_INT has no template, so it
+// makes generated code leave; it costs the program nothing else.
+// -----------------------------------------------------------------------------
+struct JitCounts { uint64_t functions = 0, checks = 0, removed = 0, entries = 0, halts = 0, bytes = 0; };
+
+// The program behaves alike in every mode; `on` is what the ordinary mode did.
+inline bool jit_lazy(Assembler& as, uint8_t top, JitCounts& on, const JitWorld& w = {}, JitRun* out = nullptr) {
+    const auto     code   = as.assemble();
+    const JitRun   plain  = jit_run_world(as, code, top, JitMode::Off, w);
+    const size_t   halt   = static_cast<size_t>(OpCode::HALT);
+    const JitStats before = jit_stats();
+    const JitRun   lazy   = jit_run_world(as, code, top, JitMode::On, w);
+    const JitStats after  = jit_stats();
+    on = { after.functions - before.functions, after.checks - before.checks, after.removed - before.removed,
+           after.entries - before.entries, after.exits[halt] - before.exits[halt],
+           after.code_bytes - before.code_bytes };
+    std::cout << "  functions " << on.functions << ", checks " << on.checks << ", removed " << on.removed
+              << ", entries " << on.entries << ", halts " << on.halts << "\n";
+    if (out) *out = plain;
+    const JitRun eager = jit_run_world(as, code, top, JitMode::Eager, w);
+    return plain == lazy && plain == eager && plain == jit_run_world(as, code, top, JitMode::Stress, w);
+}
+// i (in `i`) counts up to `limit` (in `i` + 1) in a loop that leaves after every few instructions.
+inline void jit_bad_loop(Assembler& as, const std::string& name, uint8_t i, int64_t limit) {
+    as.load_const(i, 0);
+    as.load_const(static_cast<uint8_t>(i + 1), limit);
+    as.label(name);
+    as.R6(OpCode::IS_INT, 7, i, 0);
+    as.C2(OpCode::INCR, i);
+    as.B(OpCode::BLT_INT, i, static_cast<uint8_t>(i + 1), name);
+}
+inline void jit_good_loop(Assembler& as, const std::string& name, uint8_t sum, uint8_t i, int64_t limit) {
+    as.load_const(sum, 0);
+    as.load_const(i, 0);
+    as.load_const(static_cast<uint8_t>(i + 1), limit);
+    as.label(name);
+    for (int k = 0; k < 4; ++k) as.R6(OpCode::ADD_INT, sum, sum, i);
+    as.C2(OpCode::INCR, i);
+    as.B(OpCode::BLT_INT, i, static_cast<uint8_t>(i + 1), name);
+}
+
+inline void test_jit_hot() {
+    std::cout << "=== jit_hot ===\n";
+    const bool here = SKARN_HAS_JIT != 0;
+    JitCounts  c;
+    for (const bool has_fn : { true, false })          // a script without any function is translated too
+    for (const int64_t passes : { 20, 5000 }) {        // one loop, entered in the middle of its run
+        Assembler as;
+        if (has_fn) as.declare_fn("unused", 1, 0);
+        jit_good_loop(as, "top", 0, 1, passes);
+        as.J(OpCode::HALT);
+        if (has_fn) {
+            as.label("unused");
+            as.J(OpCode::RET);
+        }
+        JitRun r;
+        check(jit_lazy(as, 8, c, {}, &r));
+        check(r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(4 * (passes * (passes - 1) / 2))));
+        const uint64_t want = here && passes > 1000 ? 1 : 0;
+        check(c.functions == want && c.entries == want && c.halts == want && c.checks == 0);
+    }
+    {   // Generated code calls functions that have none yet, by every route, and some that never
+        // get any; a cold function calls a hot one and is returned to.
+        Assembler as;
+        const uint16_t point = as.define_struct("Point", { "x" });
+        as.declare_fn("hot", 6, 1);
+        const uint16_t rare = as.declare_fn("rare", 2, 1);
+        const uint16_t show = as.declare_fn("show", 3, 1);
+        as.declare_fn("often", 2, 1);
+        as.load_const(0, 0);
+        for (int k = 0; k < 3; ++k) {
+            as.load_const(3, 700);
+            as.CALL("hot");
+            as.R6(OpCode::ADD_INT, 0, 0, 3);
+        }
+        as.J(OpCode::HALT);
+        as.label("hot");                               // r0 = passes -> sum
+        as.R6(OpCode::MOV, 1, 0, 0);
+        as.load_const(0, 0);
+        as.load_const(2, 0);
+        as.LOAD_FN(3, rare);
+        as.NEW_STRUCT(4, point);
+        as.SET_PROP(4, 0, 1);
+        as.label("loop");
+        as.R6(OpCode::MOV, 6, 2, 0);
+        as.CALL("often");
+        as.R6(OpCode::ADD_INT, 0, 0, 6);
+        as.load_const(5, 63);
+        as.R6(OpCode::AND_INT, 5, 2, 5);
+        as.R6(OpCode::SUB_INT, 5, 5, 2);               // zero below 64 only
+        as.load_const(6, 0);
+        as.B(OpCode::BEQ_INT, 5, 6, "next");
+        as.load_const(6, -640);
+        as.B(OpCode::BNE_INT, 5, 6, "next");           // 640 <= i < 704: long after `hot` is hot
+        as.R6(OpCode::MOV, 6, 2, 0);
+        as.CALL("rare");
+        as.R6(OpCode::ADD_INT, 0, 0, 6);
+        as.R6(OpCode::MOV, 6, 2, 0);
+        as.CALL_INDIRECT(3, 1);
+        as.R6(OpCode::ADD_INT, 0, 0, 6);
+        as.R6(OpCode::MOV, 6, 4, 0);
+        as.RESOLVE_CALL(1, 0);
+        as.R6(OpCode::ADD_INT, 0, 0, 6);
+        as.label("next");
+        as.C2(OpCode::INCR, 2);
+        as.B(OpCode::BLT_INT, 2, 1, "loop");
+        as.J(OpCode::RET);
+        as.label("rare");
+        as.R6(OpCode::ADD_INT, 0, 0, 0);
+        as.J(OpCode::RET);
+        as.label("show");
+        as.R6(OpCode::IS_INT, 2, 0, 0);
+        as.GET_PROP(0, 0, 0);
+        as.J(OpCode::RET);
+        as.label("often");
+        as.C2(OpCode::INCR, 0);
+        as.J(OpCode::RET);
+        JitWorld w;
+        w.methods = 1;
+        w.traits.assign(BUILTIN_COUNT + 1, TRAIT_METHOD_NONE);
+        w.traits[BUILTIN_COUNT + point] = show;
+        JitRun r;
+        check(jit_lazy(as, 3, c, w, &r));
+        int64_t want = 0;
+        for (int64_t i = 0; i < 700; ++i) want += i + 1 + (i >= 640 ? 4 * i + 700 : 0);
+        check(r.fault.empty() && r.regs[0] == std::bit_cast<uint64_t>(Value::fromSigned48(3 * want)));
+        // `hot` and `often` in the first round, `rare` (128 calls each) in the second; `show` never
+        check(c.functions == (here ? 3u : 0u));
+    }
+    {   // Once the callee has code, calls by number stay in generated code.
+        Assembler as;
+        const uint16_t point = as.define_struct("Point", { "x" });
+        const uint16_t get   = as.declare_fn("get", 2, 1);
+        as.load_const(0, 0);
+        as.load_const(1, 5000);
+        as.load_const(2, 0);
+        as.LOAD_FN(3, get);
+        as.NEW_STRUCT(4, point);
+        as.SET_PROP(4, 0, 1);
+        as.label("loop");
+        as.R6(OpCode::MOV, 5, 4, 0);
+        as.CALL_INDIRECT(3, 1);
+        as.R6(OpCode::ADD_INT, 0, 0, 5);
+        as.R6(OpCode::MOV, 5, 4, 0);
+        as.RESOLVE_CALL(1, 0);
+        as.R6(OpCode::ADD_INT, 0, 0, 5);
+        as.C2(OpCode::INCR, 2);
+        as.B(OpCode::BLT_INT, 2, 1, "loop");
+        as.J(OpCode::HALT);
+        as.label("get");
+        as.GET_PROP(0, 0, 0);
+        as.J(OpCode::RET);
+        JitWorld w;
+        w.methods = 1;
+        w.traits.assign(BUILTIN_COUNT + 1, TRAIT_METHOD_NONE);
+        w.traits[BUILTIN_COUNT + point] = get;
+        check(jit_lazy(as, 5, c, w));
+        check(!here || (c.functions == 2 && c.entries < 500));
+    }
+}
+
+inline void test_jit_entries_removed() {
+    std::cout << "=== jit_entries_removed ===\n";
+    const bool here = SKARN_HAS_JIT != 0;
+    JitCounts  c;
+    {   // The bad loop's entry goes, the good loop behind it in the same function runs translated.
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        jit_bad_loop(as, "bad", 0, 9000);
+        jit_good_loop(as, "good", 2, 3, 3000);
+        jit_bad_loop(as, "bad2", 5, 9000);
+        for (int k = 0; k < 3; ++k) as.R6(OpCode::ADD_INT, 0, 0, 0);     // or it would get no entry
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_lazy(as, 8, c, {}, &r));
+        check(r.regs[2] == std::bit_cast<uint64_t>(Value::fromSigned48(4LL * 4498500)));
+        check(!here || (c.removed == 2 && c.checks == 2 && c.entries < 2 * 2300));
+    }
+    {   // A loop that leaves once per iteration but does enough in between is examined and kept,
+        // and examined again after twice as many uses.
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        as.load_const(0, 0);
+        as.load_const(1, 0);
+        as.load_const(2, 9000);
+        as.label("top");
+        for (int k = 0; k < 8; ++k) as.R6(OpCode::ADD_INT, 0, 0, 1);
+        as.R6(OpCode::IS_INT, 7, 0, 0);
+        as.C2(OpCode::INCR, 1);
+        as.B(OpCode::BLT_INT, 1, 2, "top");
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        check(jit_lazy(as, 8, c));
+        check(!here || (c.removed == 0 && c.checks == 2 && c.entries > 8000));
+    }
+    {   // The examined entry is never met again. The next loop starts out in the counting version
+        // and must get back to the ordinary one: a run in the former is short, so it would be left
+        // some fifty times.
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        jit_bad_loop(as, "bad", 0, 200 + 2048 + 10);
+        jit_good_loop(as, "good", 2, 3, 40000);
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        check(jit_lazy(as, 8, c));
+        check(!here || (c.checks == 1 && c.removed == 0 && c.entries < 2048 + 10 + 10 && c.halts == 1));
+    }
+    {   // A run of two instructions that returns into generated code: taking its entry back would
+        // only move the switch into the caller.
+        Assembler as;
+        as.declare_fn("leaf", 2, 1);
+        as.load_const(0, 0);
+        as.load_const(1, 9000);
+        as.label("top");
+        as.R6(OpCode::MOV, 8, 0, 0);
+        as.CALL("leaf");
+        as.C2(OpCode::INCR, 0);
+        as.B(OpCode::BLT_INT, 0, 1, "top");
+        as.J(OpCode::HALT);
+        as.label("leaf");
+        as.R6(OpCode::IS_INT, 1, 0, 0);
+        as.C2(OpCode::INCR, 0);
+        as.J(OpCode::RET);
+        check(jit_lazy(as, 8, c));
+        check(!here || (c.checks >= 1 && c.removed == 0));
+    }
+    {   // `second` is translated while an entry of `leaf` is examined. Its call must not be tied to
+        // the counting version, which would leave at once ever after.
+        Assembler as;
+        as.declare_fn("leaf",   3, 1);
+        as.declare_fn("first",  4, 1);
+        as.declare_fn("second", 5, 1);
+        as.load_const(1, 200 + 2048 + 10);             // the callee's first register
+        as.CALL("first");
+        as.load_const(1, 9000);
+        as.CALL("second");
+        as.J(OpCode::HALT);
+        as.label("first");                             // calls leaf(0) every time
+        as.load_const(1, 0);
+        as.label("loop1");
+        as.load_const(4, 0);
+        as.CALL("leaf");
+        as.C2(OpCode::INCR, 1);
+        as.B(OpCode::BLT_INT, 1, 0, "loop1");
+        as.J(OpCode::RET);
+        as.label("second");                            // calls leaf(1) once it is hot
+        as.load_const(1, 0);
+        as.load_const(2, 300);
+        as.label("loop2");
+        as.B(OpCode::BLT_INT, 1, 2, "skip");
+        as.load_const(5, 1);
+        as.CALL("leaf");
+        as.label("skip");
+        as.C2(OpCode::INCR, 1);
+        as.B(OpCode::BLT_INT, 1, 0, "loop2");
+        as.J(OpCode::RET);
+        as.label("leaf");
+        as.load_const(1, 0);
+        as.B(OpCode::BNE_INT, 0, 1, "quick");
+        as.R6(OpCode::IS_INT, 2, 0, 0);
+        as.label("quick");
+        for (int k = 0; k < 6; ++k) as.R6(OpCode::ADD_INT, 0, 0, 0);
+        as.J(OpCode::RET);
+        check(jit_lazy(as, 1, c));
+        check(!here || (c.functions == 3 && c.checks == 1 && c.entries < 2048 + 200));
+    }
+    for (const int64_t at : { 100, 200 + 2048 + 20, 6000 }) {   // a fault: cold, while counting, after
+        Assembler as;
+        as.declare_fn("unused", 1, 0);
+        as.load_const(0, 0);
+        as.load_const(1, 9000);
+        as.load_const(2, at);
+        as.label("top");
+        as.R6(OpCode::IS_INT, 7, 0, 0);
+        as.R6(OpCode::SUB_INT, 3, 2, 0);
+        as.set_pos(4, 9);
+        as.R6(OpCode::DIV_INT, 4, 1, 3);
+        as.C2(OpCode::INCR, 0);
+        as.B(OpCode::BLT_INT, 0, 1, "top");
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        JitRun r;
+        check(jit_lazy(as, 8, c, {}, &r));
+        check(r.fault.find("division by zero at line 4") != std::string::npos);
+    }
+    {   // Collections all along, the counting version included.
+        Assembler as;
+        const uint16_t point = as.define_struct("Point", { "x", "next" });
+        as.declare_fn("unused", 1, 0);
+        as.load_const(0, 0);
+        as.load_const(1, 9000);
+        as.load_const(4, 0);
+        as.NEW_STRUCT(2, point);
+        as.SET_PROP(2, 0, 0);
+        as.label("top");
+        as.NEW_STRUCT(3, point);
+        as.SET_PROP(3, 0, 0);
+        as.SET_PROP(3, 1, 2);
+        as.R6(OpCode::IS_INT, 7, 0, 0);
+        as.GET_PROP(5, 3, 1);
+        as.GET_PROP(5, 5, 0);
+        as.R6(OpCode::ADD_INT, 4, 4, 5);
+        as.R6(OpCode::MOV, 2, 3, 0);
+        as.load_const(5, 0);
+        as.SET_PROP(2, 1, 5);
+        as.C2(OpCode::INCR, 0);
+        as.B(OpCode::BLT_INT, 0, 1, "top");
+        as.J(OpCode::HALT);
+        as.label("unused");
+        as.J(OpCode::RET);
+        JitWorld w;
+        w.semi = 4 * 1024;
+        JitRun r;
+        check(jit_lazy(as, 8, c, w, &r));
+        check(r.fault.empty() && r.regs[4] == std::bit_cast<uint64_t>(Value::fromSigned48(8999LL * 8998 / 2)));
+        check(!here || c.checks >= 1);
+    }
+}
+
+// Code memory that is too small: for anything, for the second function, for the counting version.
+inline void test_jit_code_memory() {
+    std::cout << "=== jit_code_memory ===\n";
+    Assembler as;
+    as.declare_fn("work", 8, 1);
+    as.load_const(0, 0);
+    as.load_const(1, 3000);
+    as.label("top");
+    as.R6(OpCode::MOV, 8, 0, 0);
+    as.CALL("work");
+    as.R6(OpCode::IS_INT, 7, 0, 0);
+    as.C2(OpCode::INCR, 0);
+    as.B(OpCode::BLT_INT, 0, 1, "top");
+    as.J(OpCode::HALT);
+    as.label("work");
+    for (int k = 0; k < 40; ++k) as.R6(OpCode::ADD_INT, 0, 0, 0);
+    as.J(OpCode::RET);
+    std::set<uint64_t> functions;
+    for (size_t bytes = 256; bytes <= 8192; bytes += 256) {
+        vm_jit::g_code_capacity = bytes;
+        JitCounts c;
+        check(jit_lazy(as, 8, c));
+        check(c.bytes <= bytes);
+        functions.insert(c.functions);
+    }
+    vm_jit::g_code_capacity = 0;
+    check(!SKARN_HAS_JIT || functions == std::set<uint64_t>{ 0, 1, 2 });
 }
 
 // =============================================================================

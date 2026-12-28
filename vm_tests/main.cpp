@@ -81,6 +81,7 @@ int main(int argc, char** argv) {
     run("native_registry",          test_native_registry);
     run("byte_natives",             test_byte_natives);
     run("call_native_high_regs",    test_call_native_high_registers);
+    run("native_unavailable",       test_native_unavailable);
     run("native_time",              test_native_time);
     run("native_procctx",           test_native_procctx);
     run("native_dirops",            test_native_dirops);
@@ -124,6 +125,7 @@ int main(int argc, char** argv) {
     run("vec",                      test_vec);
     run("bytes",                    test_bytes);
     run("bytes_append",             test_bytes_append);
+    run("map_find",                 test_map_find);
     run("map",                      test_map);
     run("map_iter_next",            test_map_iter_next);
     run("map_churn",                test_map_churn);
@@ -217,6 +219,23 @@ int main(int argc, char** argv) {
     run("select_io",                test_select_io);
     run("select_io_stop",           test_select_io_stop);
     run("actor_send_cycle",         test_actor_send_cycle);
+    run("jit_emitter",              test_jit_emitter);
+    run("jit_emitter_a64",          test_jit_emitter_a64);
+    run("jit_ops",                  test_jit_ops);
+    run("jit_num_ops",              test_jit_num_ops);
+    run("jit_alloc",                test_jit_alloc);
+    run("jit_vec",                  test_jit_vec);
+    run("jit_bytes",                test_jit_bytes);
+    run("jit_map",                  test_jit_map);
+    run("jit_calls",                test_jit_calls);
+    run("jit_heap_faults",          test_jit_heap_faults);
+    run("jit_loop",                 test_jit_loop);
+    run("jit_fault",                test_jit_fault);
+    run("jit_deep_recursion",       test_jit_deep_recursion);
+    run("jit_gc_roots",             test_jit_gc_roots);
+    run("jit_hot",                  test_jit_hot);
+    run("jit_entries_removed",      test_jit_entries_removed);
+    run("jit_code_memory",          test_jit_code_memory);
     // Registered LAST on purpose: on the switch dispatcher a runaway loop can no
     // longer overflow the native stack, but the canary still guards its ~10M-instr
     // survival + r0 == 0 invariant (Release only; Debug prints SKIPPED).

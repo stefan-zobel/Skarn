@@ -8867,6 +8867,54 @@ void test_std_deque() {
 }
 
 // =============================================================================
+// A prelude-linked program run WITHOUT a native table.
+//
+// This became reachable when std's string handling started lowering to CALL_NATIVE:
+// `indexOf` and friends are natives now, so a caller that supplies no table -- an
+// embedder, or this suite's own `cg_run_out` before it was fixed -- calls into one.
+// It used to be an assert, so Release jumped through the null table and surfaced far
+// from the cause. The VM now answers with a located fault naming the native.
+//
+// The second half is the part that keeps the claim HONEST. The configuration is not
+// broken for every program, only for one that REACHES such a native: tree-shaking
+// drops what the program never calls, so a program made of prelude-free printing
+// still runs with no table at all. A guard that simply refused every table-less run
+// would pass the first check and fail this one.
+// =============================================================================
+void test_native_table_required() {
+    auto run_without_natives = [](const std::string& src) {
+        svc::Module m = svc::compile(src.c_str(), svc::builtin_prelude());
+        Heap heap;
+        StringInterner interner;
+        std::ostringstream out;
+        execute(m.bytecode, &heap, nullptr, &interner, m.top_frame_size,
+                &m.constants, &m.struct_types, &m.string_literals, &kNoAtoms,
+                &m.function_table, &out,
+                &m.trait_table, m.trait_table_width, m.trait_method_count,
+                &m.line_table, &m.function_names, &m.column_table,
+                /*native_table=*/nullptr);
+        return out.str();
+    };
+
+    std::string msg;
+    try {
+        run_without_natives("use std::string::*\nprintln(indexOf(\"hallo\", \"ll\"))\n");
+    }
+    catch (const std::exception& e) { msg = e.what(); }
+    check_true("no_native_table_faults", !msg.empty()
+        && msg.find("no native table") != std::string::npos);
+    if (msg.empty() || msg.find("no native table") == std::string::npos)
+        std::cout << "     got: " << (msg.empty() ? "(no fault at all)" : msg) << "\n";
+
+    bool no_native_program_ran = false;
+    try { no_native_program_ran = run_without_natives("println(\"hallo\")\n") == "hallo\n"; }
+    catch (const std::exception& e) {
+        std::cout << "     unexpected fault: " << e.what() << "\n";
+    }
+    check_true("no_native_table_runs_a_program_that_needs_none", no_native_program_ran);
+}
+
+// =============================================================================
 // std::time -- the opt-in date/time library, pure Skarn (Hinnant civil<->days over epoch-ms). The
 // only impure surface is now()/Stopwatch (wall-clock/monotonic natives), tested VM-only. All KAT
 // anchors are produced by WinPython's datetime (UTC). The pure calendar math is fully deterministic,
@@ -11217,14 +11265,23 @@ fn run() -> Result[(), String] {
     // "gone", so without the world's deadlock mark only ONE of them would ever say anything.
     check_str("deadlock_two_actors_both_report", cg_run_native(U +
         "enum Msg { Peer(Pid[Msg]), Work(Int) }\n"
-        "fn side(inbox: Inbox[Msg], boss: Pid[Int]) -> () {\n"
-        "  let peer = match inbox.receive() {\n"
-        "    Mail::Msg(Msg::Peer(p)) => p,\n"
-        "    _                       => panic(\"no peer\")\n"
-        "  }\n"
+        "fn fill(peer: Pid[Msg], boss: Pid[Int]) -> () {\n"
         "  send(boss, 1)\n"
         "  let mut i = 0\n"
         "  while i < 100 { send(peer, Msg::Work(i))\n i += 1 }\n"
+        "}\n"
+        // `second` introduces itself, so its address reaches `first` ahead of its work. Were the root
+        // to introduce the two, one could be sent work before it knew its peer.
+        "fn first(inbox: Inbox[Msg], boss: Pid[Int]) -> () {\n"
+        "  match inbox.receive() {\n"
+        "    Mail::Msg(Msg::Peer(p)) => fill(p, boss),\n"
+        "    _                       => panic(\"no peer\")\n"
+        "  }\n"
+        "}\n"
+        "fn second(inbox: Inbox[Msg], to: (Pid[Msg], Pid[Int])) -> () {\n"
+        "  let (peer, boss) = to\n"
+        "  send(peer, Msg::Peer(inbox.pid()))\n"
+        "  fill(peer, boss)\n"
         "}\n"
         "fn said(me: Inbox[Int]) -> String {\n"
         "  match me.receive() {\n"
@@ -11233,10 +11290,8 @@ fn run() -> Result[(), String] {
         "  }\n"
         "}\n"
         "let me: Inbox[Int] = mainInbox()\n"
-        "let a = spawnActorBounded(side, me.pid(), 1)\n"
-        "let b = spawnActorBounded(side, me.pid(), 1)\n"
-        "send(a, Msg::Peer(b))\n"
-        "send(b, Msg::Peer(a))\n"
+        "let a = spawnActorBounded(first, me.pid(), 1)\n"
+        "let _b = spawnActorBounded(second, (a, me.pid()), 1)\n"
         "match me.receive() { Mail::Msg(_) => {}, _ => println(\"?\") }\n"
         "match me.receive() { Mail::Msg(_) => {}, _ => println(\"?\") }\n"
         "println(\"${said(me)} ${said(me)}\")\n"),
@@ -14638,17 +14693,39 @@ int main(int argc, char** argv) {
     // so `--sroa` is what runs the load-bearing sweep for it. Scanned, not
     // parsed positionally, for the same reason as the inline flags.
     bool sroa_mode = false;
+    // The baseline translator (Windows x64, macOS arm64): `--jit` / `--jit-stress` run every
+    // bytecode test and the whole differential through generated code. `--jit` translates at the
+    // first pass (JitMode::Eager): next to nothing here runs long enough to become hot. Scanned like the flags above.
+    JitMode jit_mode = JitMode::Off;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--inline")    inline_mode = true;
         if (a == "--no-inline") inline_mode = false;
         if (a == "--sroa")      sroa_mode = true;
         if (a == "--no-sroa")   sroa_mode = false;
+        if (a == "--jit")        jit_mode = JitMode::Eager;
+        if (a == "--jit-stress") jit_mode = JitMode::Stress;
     }
     svc::set_inline_calls(inline_mode);
     svc::set_sroa(sroa_mode);
+    if (jit_mode != JitMode::Off && !SKARN_HAS_JIT) {
+        std::cout << "--jit and --jit-stress are available on Windows x64 and macOS arm64 only\n";
+        return 2;
+    }
+    set_jit_mode(jit_mode);
     std::cout << "[codegen inlining: " << (inline_mode ? "ON (shipping default)" : "off")
-              << " | sroa: " << (sroa_mode ? "ON" : "off (shipping default)") << "]\n";
+              << " | sroa: " << (sroa_mode ? "ON" : "off (shipping default)")
+              << " | jit: " << (jit_mode == JitMode::Off ? "off"
+                                : jit_mode == JitMode::Eager ? "EAGER" : "STRESS") << "]\n";
+    // A green run proves something only if generated code actually ran, so say how much did.
+    struct JitTally {
+        ~JitTally() {
+            const JitStats s = jit_stats();
+            if (s.programs)
+                std::cout << "[jit] programs=" << s.programs << " translated=" << s.translated << "/"
+                          << s.instructions << " entries=" << s.entries << "\n";
+        }
+    } jit_tally;
 
     // GC benchmark entry: `static_compiler_tests --bench [N]` (measurement only, no
     // collector change; run in Release). Separate from the gated test suite -- returns 0.
@@ -14812,6 +14889,7 @@ int main(int argc, char** argv) {
     test_map_helpers();
     test_std_set();
     test_std_deque();
+    test_native_table_required();
     test_std_time();
     test_std_cli();
     test_std_hash();

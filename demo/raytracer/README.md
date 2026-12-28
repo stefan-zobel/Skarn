@@ -91,6 +91,11 @@ Measured on an AMD Ryzen 5 5600H, Release x64, at the full size (470×264 × 16 
 primary rays), with inlining switched off (`skarnvm --no-inline`). Your machine will
 differ; the ratios are the interesting part.
 
+**All tables here are the interpreter's, measured with `--no-jit`.** By default `skarnvm` translates
+functions that run often to machine code (see "Baseline translator" in
+[VirtualMachine.md](../../docs/VirtualMachine.md)). At full size that renders about 3.6× as fast on
+the main thread.
+
 | | idiomatic `Sphere` | `--fast` `FastSphere` |
 |---|---|---|
 | wall | 40.3 s | 36.4 s |
@@ -135,7 +140,7 @@ reason each task builds the four-sphere scene itself: the scene holds `dyn` valu
 Task k takes rows k, k+N, k+2N, …, because the sky rows at the top are much cheaper than the ground rows.
 Equal bands would leave some tasks idle.
 
-Same machine, full size, inlining on, three interleaved rounds (median / best):
+Same machine, full size, inlining on, `--no-jit`, three interleaved rounds (median / best):
 
 | tasks | render | speedup |
 |---|---|---|
@@ -149,6 +154,9 @@ The 5600H has six cores and twelve hardware threads. Two tasks scale almost perf
 curve flattens, because the clock drops as more cores are busy and a hyperthread adds much less than a core.
 The laptop also slowed down from round to round, which is why the best-of-three column is the fairer one.
 Every run reproduced the pinned checksum. Each task adds about 8 MB of memory: its own heap and stacks.
+
+**Without `--no-jit` the tasks do not pay off here.** Only the main program is translated to machine code;
+tasks are interpreted. So the sequential render, at about 6.4 s, beats the one on twelve tasks, at about 9.5 s.
 
 ### What the kernels show
 

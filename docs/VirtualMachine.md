@@ -70,6 +70,9 @@ compiler, the driver and the test programs include its headers and link it.
 | `Opcodes.h` | the instruction set: `OpCode`, `Layout`, `OpList[]`, bytecode version numbers |
 | `Interpreter.h` | the dispatch loop `run_switch_loop` and its fault wrapper `run_switch` |
 | `NumericOps.h` | promoting arithmetic helpers used by the loop |
+| `Jit.h` | the optional baseline translator to machine code: one template per opcode |
+| `JitOps.h`, `X64Emitter.h`, `A64Emitter.h` | the machine operations the templates are written in, and their encoders for x64 and arm64 |
+| `JitMemory.h` | the executable memory the translated code lives in |
 | `Context.h`, `VM.h` | the per-execution interpreter state and the tables it reaches |
 | `VM_Resources.h` | the register, return, frame-size and closure stacks |
 | `Heap.h` | object headers and the copying collector |
@@ -286,8 +289,10 @@ the loops they replace ran one bytecode operation per byte, and they carry no na
 library functions over them are unchanged. The integer one answers through an option, so a malformed range
 is an ordinary absent value rather than an error channel; its magnitude is capped at the language's
 integer range in both signs. One consequence reaches every embedder: because ordinary string handling now
-calls a native, running a program built against the standard library WITHOUT a native table is no longer a
-valid configuration.
+calls a native, a program that REACHES one of them needs a native table. Tree-shaking decides the rest, so a
+program that calls no native still runs without one. A call that finds no table, an id outside the table, or
+an entry left empty is a located fault naming the native rather than a jump through nothing — so a host may
+also hand over a table with entries deliberately left out.
 
 **Adding a native:**
 
@@ -691,7 +696,8 @@ line would cost a program printing a million lines four to eleven times its run 
 
 `run_switch_loop` in `Interpreter.h` is a single `while (true) { switch (opcode) }` loop. The instruction
 pointer, register window, return-stack cursors and current frame size live in local variables, which the
-compiler keeps in machine registers.
+compiler keeps in machine registers. On Windows the loop is placed at the start of the code section
+(`.text$a`), because its speed depends on its alignment and the compiler guarantees only 16 bytes.
 
 **Safepoints.** The collector reads roots through `Context`, but the live cursors are locals. So the loop
 writes them back (`SYNC_TO_CTX`) immediately before every opcode that can allocate. Between allocations the
@@ -704,6 +710,38 @@ with the default `/sdl` and whole-program optimization settings. The fault frame
 separate, non-inlined function: on Windows because a handler inside the loop would force that state back
 into memory, and on POSIX because `sigsetjmp` returns twice, which would leave the caller's own variables
 indeterminate if the two were inlined together.
+
+## Baseline translator
+
+On Windows x64 and macOS arm64 `skarnvm` translates the functions of a program that run often to machine code.
+`--no-jit` switches that off, so a suspicious result can be compared with the interpreter's. `--jit-report`
+prints a tally to standard error. `execute()` itself only interprets unless `set_jit_mode()` was called. Two
+modes are for testing: `--jit-eager` translates a function at its first call, `--jit-stress` also returns to the
+interpreter after every instruction.
+
+- **One template per opcode, shared by both machines.** `Jit.h` writes each template once, in the operations
+  and register roles of `JitOps.h`; `X64Emitter.h` and `A64Emitter.h` encode them.
+- **A function is translated once it proves hot.** The interpreter counts passes through function starts and loop
+  heads. At 200 the function is translated and entered on the spot, in the middle of a loop too. A program
+  without a hot function allocates no executable memory.
+- **An entry that does not pay is taken back.** Switching between the engines costs about as much as interpreting
+  five instructions. A place where the interpreter often enters generated code is therefore examined: for a
+  while its function runs in a version that counts instructions, and if the runs are too short on average, that
+  place is interpreted from then on. The count depends on the program alone, never on a clock.
+- **Every value stays in the register window**, and calls write the same stacks the interpreter writes. The
+  collector finds its roots where it always does, so generated code needs no stack maps.
+- **What a template cannot do goes back to the interpreter**, which executes exactly that instruction: an
+  opcode without a template, an operand of an unexpected type, every fault, a stack that must grow, a heap
+  that is full. Generated code calls C++ only for map operations that neither allocate nor raise. Results and
+  error messages are therefore those of the interpreter.
+- **Executable memory** is one reserved area that translated functions are appended to. It is never writable and
+  executable at once. On macOS it is mapped with `MAP_JIT`; a
+  program signed for the hardened runtime needs the entitlement `com.apple.security.cs.allow-jit`. If the
+  memory cannot be had, the program is interpreted.
+- Only the program itself is translated; tasks and actors are interpreted.
+
+`tests/run_jit_checks.py` runs whole programs interpreted and translated and compares their results.
+`demo/bench/exitbench.skn` holds loops that a careless translator would make slower.
 
 ## Invariants
 

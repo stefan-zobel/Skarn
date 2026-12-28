@@ -69,6 +69,39 @@ struct TaskEntry {
     Isolate*       isolate    = nullptr;   // this isolate's own record in it
 };
 
+// Baseline translator to machine code (Jit.h), for Windows x64 and macOS arm64 only. OFF
+// until set_jit_mode() is called, which skarnvm does by default. A process-wide switch, read once by each root execute(); tasks
+// and actors always interpret.
+//   On     -- translate a function once it proves hot, and take an entry into it back if
+//             generated code keeps leaving again soon behind it.
+//   Eager  -- the same with minimal thresholds: translate at the first pass. For tests, whose
+//             programs are too short to become hot.
+//   Stress -- enter at every translated instruction and leave again behind it, so the two
+//             engines take turns. Slow; it exists to test the crossings between them.
+#if (defined(_WIN32) && defined(_M_X64)) || (defined(__APPLE__) && defined(__aarch64__))
+#  define SKARN_HAS_JIT 1
+#else
+#  define SKARN_HAS_JIT 0
+#endif
+enum class JitMode : uint8_t { Off, On, Eager, Stress };
+void set_jit_mode(JitMode mode);          // no effect where SKARN_HAS_JIT is 0
+
+// Totals over every execute() that has ended in this process.
+struct JitStats {
+    uint64_t programs     = 0;            // executions with translated code
+    uint64_t instructions = 0;            // bytecode instructions in those programs ...
+    uint64_t translated   = 0;            // ... and how many of them were translated
+    uint64_t entry_points = 0;
+    uint64_t code_bytes   = 0;
+    uint64_t translate_ns = 0;
+    uint64_t functions    = 0;            // functions translated
+    uint64_t checks       = 0;            // entries examined for whether they pay ...
+    uint64_t removed      = 0;            // ... and found not to
+    uint64_t entries      = 0;            // times the interpreter entered generated code
+    uint64_t exits[256]   = {};           // ... and left it, by the opcode it was handed back
+};
+JitStats jit_stats();
+
 // Sets up VM_Resources + Context, runs the bytecode, and returns the resources
 // so the caller can inspect registers after HALT. Default arguments live here
 // (the sole declaration); the definition in vmcore.cpp must not repeat them.

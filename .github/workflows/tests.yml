@@ -40,6 +40,17 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
+      # `--jit` translates the program to arm64 code; `--jit-stress` returns to the interpreter
+      # after every instruction. Separate steps, so ctest keeps the same entries everywhere.
+      - name: static_compiler_tests (JIT)
+        run: build/static_compiler_tests --jit
+
+      - name: static_compiler_tests (JIT, stress)
+        run: build/static_compiler_tests --jit-stress
+
+      - name: Programs (JIT against the interpreter)
+        run: python tests/run_jit_checks.py --exe build/skarnvm --rounds 5
+
   windows:
     name: Windows (x64, Release)
     if: ${{ inputs.platform == 'all' || inputs.platform == 'Windows' }}
@@ -66,6 +77,17 @@ jobs:
 
       - name: static_compiler_tests
         run: x64\Release\static_compiler_tests.exe
+
+      # The same suite through generated x64 code; `--jit-stress` returns to the interpreter after
+      # every instruction.
+      - name: static_compiler_tests (JIT)
+        run: x64\Release\static_compiler_tests.exe --jit
+
+      - name: static_compiler_tests (JIT, stress)
+        run: x64\Release\static_compiler_tests.exe --jit-stress
+
+      - name: Programs (JIT against the interpreter)
+        run: python tests/run_jit_checks.py --exe x64/Release/skarnvm.exe --rounds 5
 
       - name: skarn_lsp selftest
         run: x64\Release\skarn_lsp.exe --selftest

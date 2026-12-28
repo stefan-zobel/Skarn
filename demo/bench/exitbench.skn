@@ -1,0 +1,103 @@
+// exitbench.skn -- loops that a baseline translator could make SLOWER.
+//
+// Each kernel below lives on an operation the translator has no template for, so
+// generated code must hand over to the interpreter every few instructions. Where
+// too little happens in between, the translator is expected to notice and to leave
+// the loop alone: `tight` and the first loop of `mixed`, whose second loop must
+// still be translated.
+//
+//   skarnvm --no-jit demo/bench/exitbench.skn
+//   skarnvm --jit-report demo/bench/exitbench.skn
+//
+// One line per kernel: a checksum, which must not depend on the mode, and the time.
+
+use std::env::*
+
+
+// The shortest loop with an exit in it.
+fn tight(n: Int) -> Int {
+    let mut x = 1.5
+    let mut i = 0
+    while i < n {
+        x = floor(x)
+        i = i + 1
+    }
+    toInt(x)
+}
+
+
+// Rounding a Double: one short loop, one exit per iteration.
+fn rounding(n: Int) -> Int {
+    let mut sum = 0.0
+    let mut x = 0.25
+    let mut i = 0
+    while i < n {
+        x = x + 0.75
+        sum = sum + floor(x)
+        i = i + 1
+    }
+    toInt(sum)
+}
+
+
+// Comparing strings.
+fn strings(n: Int) -> Int {
+    let words = toVec(["alpha", "beta", "gamma", "beta"])
+    let mut hits = 0
+    let mut i = 0
+    while i < n {
+        if words[i & 3] == "beta" {
+            hits = hits + 1
+        }
+        i = i + 1
+    }
+    hits
+}
+
+
+// A closure that reads what it captured.
+fn captured(n: Int) -> Int {
+    let k = n & 7
+    let step = fn(x: Int) -> Int { (x + k) & 0xFFFF }
+    let mut v = 1
+    let mut i = 0
+    while i < n {
+        v = step(v)
+        i = i + 1
+    }
+    v
+}
+
+
+// Two loops in one function: the first is nothing but exits, the second has none.
+fn mixed(n: Int) -> Int {
+    let short = n / 4
+    let mut sum = 7.5
+    let mut i = 0
+    while i < short {
+        sum = floor(sum)
+        i = i + 1
+    }
+    let mut v = toInt(sum)
+    let mut k = 0
+    while k < n {
+        v = (v * 31 + k) & 0xFFFFFF
+        k = k + 1
+    }
+    v
+}
+
+
+fn run(name: String, kernel: fn(Int) -> Int, n: Int) -> () {
+    let t0 = nanoTime()
+    let sum = kernel(n)
+    let wall = nanoTime() - t0
+    println("${name} checksum=${sum} wall_ns=${wall}")
+}
+
+
+run("tight", tight, 6000000)
+run("rounding", rounding, 5000000)
+run("strings", strings, 4000000)
+run("captured", captured, 4000000)
+run("mixed", mixed, 8000000)

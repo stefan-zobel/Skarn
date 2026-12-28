@@ -1,0 +1,243 @@
+// mapbench.skn -- programs that live on maps, timed one by one: counting with Int and String
+// keys, lookups, sets, deletion, growth, iteration and a breadth-first search.
+//
+//   skarnvm --no-jit demo/bench/mapbench.skn
+//   skarnvm --jit-report demo/bench/mapbench.skn 1 int-count
+//
+// Each line reports the kernel, its checksum and its wall time. The checksums depend neither on
+// the options nor on the order a map is walked in. The first argument scales the work (default
+// 1), the second runs one kernel only.
+use std::env::*
+use std::set::*
+use std::string::*
+
+
+fn next(x: Int) -> Int {
+    (x * 1103515 + 12345) & 0x7FFFFFFF
+}
+
+fn sumOf(m: Map[Int, Int]) -> Int {
+    let mut sum = 0
+    for (k, v) in m {
+        sum = sum + k * v
+    }
+    sum
+}
+
+// Counts n pseudo-random keys below `keys`.
+fn intCount(n: Int, keys: Int) -> Int {
+    let mut m: Map[Int, Int] = #{}
+    for k in range(0, keys) {
+        m[k] = 0
+    }
+    let mut x = 12345
+    let mut i = 0
+    while i < n {
+        x = next(x)
+        m[(x >> 8) % keys] += 1
+        i = i + 1
+    }
+    sumOf(m)
+}
+
+fn wordList(n: Int, prefix: String) -> Vec[String] {
+    let mut words: Vec[String] = vec()
+    for i in range(0, n) {
+        push(words, prefix + i * 7919 % 10007)
+    }
+    words
+}
+
+fn strCount(words: Vec[String], n: Int) -> Int {
+    let mut m: Map[String, Int] = #{}
+    let mut x = 12345
+    let mut i = 0
+    while i < n {
+        x = next(x)
+        let w = words[(x >> 8) % len(words)]
+        if has(m, w) {
+            m[w] += 1
+        } else {
+            m[w] = 1
+        }
+        i = i + 1
+    }
+    let mut sum = 0
+    for (k, v) in m {
+        sum = sum + len(k) * v * v
+    }
+    sum
+}
+
+fn strLookup(words: Vec[String], n: Int) -> Int {
+    let mut m: Map[String, Int] = #{}
+    for w in words {
+        m[w] = len(m)
+    }
+    let mut sum = 0
+    let mut x = 12345
+    let mut i = 0
+    while i < n {
+        x = next(x)
+        sum = sum + m[words[(x >> 8) % len(words)]]
+        i = i + 1
+    }
+    sum
+}
+
+fn getOption(n: Int) -> Int {
+    let mut m: Map[Int, Int] = #{}
+    let mut x = 12345
+    let mut sum = 0
+    let mut i = 0
+    while i < n {
+        x = next(x)
+        let k = (x >> 8) % 2000
+        sum = sum + getOr(m, k + 500, 1)
+        match get(m, k) {
+            Some(v) => {
+                sum = sum + v
+            },
+            None => {
+                sum = sum + 3
+            }
+        }
+        upsert(m, k, 1, fn(v: Int) { v + 1 })
+        i = i + 1
+    }
+    sum
+}
+
+fn setOps(n: Int) -> Int {
+    let mut sum = 0
+    for round in range(0, n) {
+        let mut a: Set[Int] = Set::new()
+        let mut b: Set[Int] = Set::new()
+        let mut i = 0
+        while i < 1000 {
+            a.insert(i * 3 + round)
+            b.insert(i * 5)
+            i = i + 1
+        }
+        let c = a.intersect(b)
+        sum = sum + c.size()
+        i = 0
+        while i < 3000 {
+            if a.isMember(i) {
+                sum = sum + i
+            }
+            i = i + 1
+        }
+    }
+    sum
+}
+
+// Keeps 1000 live keys: every step adds one and removes the oldest.
+fn churn(n: Int) -> Int {
+    let mut m: Map[Int, Int] = #{}
+    let mut sum = 0
+    let mut i = 0
+    while i < n {
+        m[i * 17] = i
+        if i >= 1000 && delete(m, (i - 1000) * 17) {
+            sum = sum + 1
+        }
+        i = i + 1
+    }
+    sum * 10000 + len(m)
+}
+
+fn build(rounds: Int) -> Int {
+    let mut sum = 0
+    for round in range(0, rounds) {
+        let mut m: Map[Int, Int] = #{}
+        let mut i = 0
+        while i < 20000 {
+            m[i * 31 + round] = i
+            i = i + 1
+        }
+        sum = sum + len(m)
+    }
+    sum
+}
+
+fn iterate(rounds: Int) -> Int {
+    let mut m: Map[Int, Int] = #{}
+    for i in range(0, 5000) {
+        m[i * 13] = i
+    }
+    let mut sum = 0
+    for _ in range(0, rounds) {
+        for (k, v) in m {
+            sum = sum + k - v
+        }
+    }
+    sum
+}
+
+// Breadth-first search over an adjacency map; the checksum is the sum of all distances.
+fn graph(nodes: Int, rounds: Int) -> Int {
+    let mut edges: Map[Int, Vec[Int]] = #{}
+    let mut x = 12345
+    for i in range(0, nodes) {
+        let mut out: Vec[Int] = vec()
+        push(out, (i + 1) % nodes)
+        for _ in range(0, 4) {
+            x = next(x)
+            push(out, (x >> 8) % nodes)
+        }
+        edges[i] = out
+    }
+    let mut sum = 0
+    for round in range(0, rounds) {
+        let mut dist: Map[Int, Int] = #{}
+        let mut queue: Vec[Int] = vec()
+        push(queue, round)
+        dist[round] = 0
+        let mut head = 0
+        while head < len(queue) {
+            let node = queue[head]
+            head = head + 1
+            let d = dist[node]
+            sum = sum + d
+            let out = edges[node]
+            let mut i = 0
+            while i < len(out) {
+                let to = out[i]
+                if !has(dist, to) {
+                    dist[to] = d + 1
+                    push(queue, to)
+                }
+                i = i + 1
+            }
+        }
+    }
+    sum
+}
+
+let argv = args()
+let scale = if len(argv) > 0 { unwrapOr(parseInt(argv[0]), 1) } else { 1 }
+let only = if len(argv) > 1 { argv[1] } else { "" }
+
+fn run(only: String, name: String, kernel: fn() -> Int) -> () {
+    if only != "" && only != name {
+        return ()
+    }
+    let t0 = nanoTime()
+    let sum = kernel()
+    let t1 = nanoTime()
+    println(padEnd(name, 11, ' ') + " checksum=" + sum + " wall_ns=" + (t1 - t0))
+}
+
+let short = wordList(2000, "w")
+let long = wordList(2000, "a/rather/long/path/to/some/resource/")
+run(only, "int-count", fn() { intCount(2000000 * scale, 1000) })
+run(only, "int-large", fn() { intCount(1000000 * scale, 300000) })
+run(only, "str-count", fn() { strCount(short, 1000000 * scale) })
+run(only, "str-long", fn() { strLookup(long, 1500000 * scale) })
+run(only, "get-option", fn() { getOption(400000 * scale) })
+run(only, "set-ops", fn() { setOps(150 * scale) })
+run(only, "churn", fn() { churn(1000000 * scale) })
+run(only, "build", fn() { build(40 * scale) })
+run(only, "iterate", fn() { iterate(400 * scale) })
+run(only, "graph", fn() { graph(20000, 8 * scale) })

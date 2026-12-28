@@ -1,0 +1,172 @@
+// codecbench.skn -- parsers and codecs written in Skarn, timed one by one: JSON, CRC-32,
+// MurmurHash3, hex, binary integers, RESP and a regular expression. They live on Bytes and
+// Strings, unlike the numeric kernels of jitbench.skn.
+//
+//   skarnvm --no-jit demo/bench/codecbench.skn
+//   skarnvm --jit-report demo/bench/codecbench.skn 1 json-parse
+//
+// Each line reports the kernel, its checksum and its wall time. The checksums must not depend on
+// the options. The first argument scales the work (default 1), the second runs one kernel only.
+use std::bytes::*
+use std::env::*
+use std::hash::*
+use std::json::*
+use std::regex::*
+use std::resp::*
+use std::string::*
+
+
+// A JSON document of n records with nested arrays, numbers and escaped strings.
+fn document(n: Int) -> String {
+    let mut sb = stringBuilder()
+    sb.append("[")
+    let mut i = 0
+    while i < n {
+        if i > 0 {
+            sb.append(",")
+        }
+        sb.append("{\"id\":" + i + ",\"name\":\"user " + (i * 7919 % 1000))
+        sb.append("\",\"active\":" + (i % 3 == 0) + ",\"score\":" + (i % 97) + ".25")
+        sb.append(",\"note\":\"line one\\nsays \\\"hi\\\" \\u00e9\",")
+        sb.append("\"tags\":[\"alpha\",\"beta\",null," + (i * 31) + "]}")
+        i = i + 1
+    }
+    sb.append("]")
+    sb.build()
+}
+
+fn payload(n: Int) -> Bytes {
+    let mut b = bytes(n)
+    let mut x = 12345
+    let mut i = 0
+    while i < n {
+        x = (x * 1103515 + 12345) & 0x7FFFFFFF
+        push(b, x >> 16)
+        i = i + 1
+    }
+    b
+}
+
+fn jsonParse(text: String, rounds: Int) -> Int {
+    let mut sum = 0
+    for _ in range(0, rounds) {
+        match Json::parse(text) {
+            Ok(Json::Arr(items)) => {
+                sum = sum + len(items)
+            },
+            Ok(_) => panic("not an array"),
+            Err(e) => panic(e)
+        }
+    }
+    sum
+}
+
+fn jsonWrite(text: String, rounds: Int) -> Int {
+    let doc = unwrap(Json::parse(text))
+    let mut sum = 0
+    for _ in range(0, rounds) {
+        sum = sum + len(doc.stringify())
+    }
+    sum
+}
+
+fn crc(data: Bytes, rounds: Int) -> Int {
+    let mut sum = 0
+    for _ in range(0, rounds) {
+        sum = sum ^ (crc32(data) + sum)
+    }
+    sum
+}
+
+fn murmur(data: Bytes, rounds: Int) -> Int {
+    let mut h = 1
+    for _ in range(0, rounds) {
+        h = murmur3(data, h)
+    }
+    h
+}
+
+fn hex(data: Bytes, rounds: Int) -> Int {
+    let mut sum = 0
+    for i in range(0, rounds) {
+        let back = unwrap(fromHex(toHex(data)))
+        sum = sum + len(back) + back[i % len(back)]
+    }
+    sum
+}
+
+fn integers(n: Int) -> Int {
+    let mut out = bytes()
+    let mut i = 0
+    while i < n {
+        writeVarU(out, i * 37)
+        writeU32LE(out, i * 65537)
+        i = i + 1
+    }
+    let mut r = ByteReader::new(out)
+    let mut sum = 0
+    while !r.atEnd() {
+        sum = sum + unwrap(r.readVarU()) + unwrap(r.readU32LE())
+    }
+    sum
+}
+
+fn resp(n: Int) -> Int {
+    let mut out = bytes()
+    let mut i = 0
+    while i < n {
+        appendCommand(out, toVec(["SET", "key:" + i, "value " + i * 3]))
+        appendInteger(out, i)
+        i = i + 1
+    }
+    let mut r = RespReader::new()
+    r.feed(out)
+    let mut sum = 0
+    loop {
+        match unwrap(r.next()) {
+            Some(Resp::Arr(words)) => {
+                sum = sum + len(words)
+            },
+            Some(Resp::Integer(v)) => {
+                sum = sum + v
+            },
+            Some(_) => panic("unexpected value"),
+            None => break
+        }
+    }
+    sum
+}
+
+fn regex(text: String) -> Int {
+    let re = unwrap(Regex::compile("us(er|age) [0-9]+5"))
+    let mut sum = 0
+    for _ in re.searchAll(text) {
+        sum = sum + 1
+    }
+    sum
+}
+
+let argv = args()
+let scale = if len(argv) > 0 { unwrapOr(parseInt(argv[0]), 1) } else { 1 }
+let only = if len(argv) > 1 { argv[1] } else { "" }
+
+fn run(only: String, name: String, kernel: fn() -> Int) -> () {
+    if only != "" && only != name {
+        return ()
+    }
+    let t0 = nanoTime()
+    let sum = kernel()
+    let t1 = nanoTime()
+    println(padEnd(name, 11, ' ') + " checksum=" + sum + " wall_ns=" + (t1 - t0))
+}
+
+let text = document(400)
+let data = payload(65536)
+run(only, "json-parse", fn() { jsonParse(text, 40 * scale) })
+run(only, "json-write", fn() { jsonWrite(text, 40 * scale) })
+run(only, "crc32", fn() { crc(data, 120 * scale) })
+run(only, "murmur3", fn() { murmur(data, 30 * scale) })
+run(only, "hex", fn() { hex(data, 24 * scale) })
+run(only, "integers", fn() { integers(300000 * scale) })
+run(only, "resp", fn() { resp(80000 * scale) })
+run(only, "regex", fn() { regex(repeatStr(text, 6 * scale)) })

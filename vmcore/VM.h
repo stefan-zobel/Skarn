@@ -17,6 +17,7 @@ struct NetRegistry;  // opaque per-execution TCP socket registry (defined in vmc
 struct FileRegistry; // opaque per-execution open-file registry (defined in vmcore.cpp)
 struct IsolateLocal; // this execution's place among the tasks and actors of its world (vmcore.cpp)
 struct ProgramImage; // the read-only program an execute() runs (Execute.h)
+namespace vm_jit { class JitCode; }   // translated code of this execute() (Jit.h)
 
 // Native function signature (identical to the alias in Opcodes.h; a typedef may be
 // re-declared to the same type, so both headers can appear in one TU). Declared here
@@ -164,6 +165,8 @@ struct VM {
     std::size_t           function_names_size = 0;
     const std::string*    function_modules      = nullptr; // parallel to function_names: owning module prefix
     std::size_t           function_modules_size = 0;
+    // Translated code for this execution, or null to interpret everything (the default). Non-owning.
+    vm_jit::JitCode*      jit                   = nullptr;
 };
 
 // Forward all currently active external strong roots (for now: only interned

@@ -63,7 +63,8 @@ path.
 
 ## Results
 
-On a six-core laptop (12 threads, shared by server and load generator), 16 clients, medians of five rounds:
+On a six-core laptop (12 threads, shared by server and load generator), 16 clients, `--no-jit`, medians of five
+rounds:
 
 | workers | `/` requests/s | p50 | `/work/8000` requests/s | p50 | p95 |
 |---|---|---|---|---|---|
@@ -81,6 +82,11 @@ No request failed in any run.
   answering now overlap; more workers change nothing, since they are not the bottleneck.
 - **Round robin costs latency.** The acceptor does not know which worker is busy, so a request may wait
   behind another while a worker is idle: at four workers the p95 is more than twice the p50.
+
+**Without `--no-jit` the row with 0 workers is about 2.5× as fast on `/work/8000`**, and the others stay as they are:
+only the main program is translated to machine code (see "Baseline translator" in
+[VirtualMachine.md](../../docs/VirtualMachine.md)), actors are interpreted. Answering on the main thread then
+roughly matches four workers; twelve are still about 1.5× as fast.
 
 With `--dispatch=pull`, measured side by side with round robin in a second run (`/work/8000`):
 

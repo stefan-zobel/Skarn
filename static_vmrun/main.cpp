@@ -253,7 +253,13 @@ void print_usage() {
                  "  --sroa       dissolve a non-escaping struct binding into one register per\n"
                  "               FIELD, so the object is never built. Codegen-only (same values),\n"
                  "               OFF by default, and dependent on inlining. --sroa-max-fields N\n"
-                 "               caps the field count it will dissolve; 0 dissolves nothing\n";
+                 "               caps the field count it will dissolve; 0 dissolves nothing\n"
+                 "  --no-jit     only interpret. On Windows x64 and macOS arm64 functions that run\n"
+                 "               often are otherwise translated to machine code (--jit, the default),\n"
+                 "               with the same results. Also valid with --run-bytecode.\n"
+                 "               --jit-report prints a tally to standard error. For testing:\n"
+                 "               --jit-eager translates a function at its first call, --jit-stress\n"
+                 "               also returns to the interpreter after every instruction (slow)\n";
 }
 
 // Print the offending source line and a caret under the fault column. Only renders when
@@ -375,6 +381,10 @@ int main(int argc, char** argv) {
     bool sroa_report = false;                // --sroa-report: dissolution tally to stderr
     int  sroa_max_fields = svc::sroa_max_fields();   // --sroa-max-fields N (0 = the null control)
     bool sroa_given  = false;   // for the --run-bytecode check
+    bool jit_report  = false;   // --jit-report: translation tally to stderr after the run
+    // The driver translates hot functions unless told not to; execute() itself defaults to
+    // interpreting, so a test or an embedder chooses. No effect where there is no translator.
+    set_jit_mode(JitMode::On);
     std::vector<std::string> script_args;   // positional args AFTER the script path -> args()
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -442,6 +452,16 @@ int main(int argc, char** argv) {
             sroa_on = true;  sroa_given = true;
         } else if (arg == "--no-sroa") {
             sroa_on = false; sroa_given = true;
+        } else if (arg == "--jit" || arg == "--jit-eager" || arg == "--jit-stress") {
+            if (!SKARN_HAS_JIT) {
+                std::cerr << "error: " << arg << " is available on Windows x64 and macOS arm64 only\n";
+                return 2;
+            }
+            set_jit_mode(arg == "--jit" ? JitMode::On : arg == "--jit-eager" ? JitMode::Eager : JitMode::Stress);
+        } else if (arg == "--no-jit") {
+            set_jit_mode(JitMode::Off);   // accepted on every platform
+        } else if (arg == "--jit-report") {
+            jit_report = true;
         } else if (arg == "--sroa-report") {
             sroa_report = true; sroa_given = true;
         } else if (arg == "--sroa-max-fields") {
@@ -471,6 +491,29 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // Printed on every way out of main once a program has run, a fault and exit(code) included.
+    struct JitReport {
+        const bool& wanted;
+        ~JitReport() {
+            if (!wanted) return;
+            JitStats s = jit_stats();
+            std::cerr << "[jit] programs=" << s.programs << " translated=" << s.translated << "/"
+                      << s.instructions << " functions=" << s.functions << " entry_points=" << s.entry_points << " code_bytes="
+                      << s.code_bytes << " translate_us=" << s.translate_ns / 1000
+                      << " entries=" << s.entries
+                      << " checks=" << s.checks << " removed=" << s.removed << "\n";
+            for (int shown = 0; shown < 8; ++shown) {       // the opcodes that cost most crossings
+                const OpEntry* top = nullptr;
+                for (const OpEntry& e : OpList)
+                    if (s.exits[static_cast<uint8_t>(e.id)]
+                        && (!top || s.exits[static_cast<uint8_t>(e.id)] > s.exits[static_cast<uint8_t>(top->id)])) top = &e;
+                if (!top) break;
+                std::cerr << "[jit]   exits at " << top->name << ": " << s.exits[static_cast<uint8_t>(top->id)] << "\n";
+                s.exits[static_cast<uint8_t>(top->id)] = 0;
+            }
+        }
+    } jit_reporter{ jit_report };
+
     // ---- --dump-names: a listing of the embedded std, not of a program ----------
     // Alone or not at all: any other option or a script path would be silently ignored.
     if (dump_names) {
